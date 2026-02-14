@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ART_DIR="$ROOT_DIR/artifacts/benchmarks"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 RUN_DIR="$ART_DIR/$RUN_ID"
+BENCH_FILE_COUNT="${BENCH_FILE_COUNT:-2000}"
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -75,7 +76,7 @@ bench_baseline() {
   local statefile="$RUN_DIR/watchman.state"
   local statedir="$RUN_DIR/watchman-statedir"
   mkdir -p "$statedir"
-  mk_workload "$repo" 2000
+  mk_workload "$repo" "$BENCH_FILE_COUNT"
 
   WATCHMAN_TEST_STATE_DIR="$statedir" watchman --no-site-spawner --no-save-state --unix-listener-path="$sock" --statefile="$statefile" --foreground --logfile="$RUN_DIR/watchman.log" >"$RUN_DIR/watchman.stdout" 2>&1 &
   local pid=$!
@@ -149,11 +150,11 @@ bench_candidate() {
   local out="$RUN_DIR/candidate.json"
   local repo="$RUN_DIR/repo-candidate"
   local sock="$RUN_DIR/candidate.sock"
-  mk_workload "$repo" 2000
+  mk_workload "$repo" "$BENCH_FILE_COUNT"
 
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" >/dev/null
+  cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" >/dev/null
 
-  "$ROOT_DIR/target/debug/watchman-fanotify" --socket "$sock" >"$RUN_DIR/candidate.stdout" 2>&1 &
+  "$ROOT_DIR/target/release/watchman-fanotify" --socket "$sock" >"$RUN_DIR/candidate.stdout" 2>&1 &
   local pid=$!
   sleep 1
 
