@@ -1,0 +1,1 @@
+["trigger", "__REPO_PATH__", {"name": "jj-background-monitor", "command": ["jj", "debug", "snapshot"]}]
