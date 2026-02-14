@@ -17,9 +17,53 @@ mk_workload() {
   local repo_dir="$1"
   local files="${2:-2000}"
   mkdir -p "$repo_dir"
+  printf '{}\n' >"$repo_dir/.watchmanconfig"
   for i in $(seq 1 "$files"); do
     printf 'file %s\n' "$i" >"$repo_dir/file-$i.txt"
   done
+}
+
+proc_rss_kb() {
+  local pid="$1"
+  ps -o rss= -p "$pid" | tr -d ' '
+}
+
+json_int() {
+  local v="${1:-0}"
+  if [[ -z "$v" ]]; then
+    echo 0
+  else
+    echo "$v"
+  fi
+}
+
+baseline_query_names() {
+  local sock="$1"
+  local statedir="$2"
+  local repo="$3"
+  WATCHMAN_TEST_STATE_DIR="$statedir" watchman --no-site-spawner -j --unix-listener-path="$sock" <<JSON
+["query", "$repo", {"fields":["name"]}]
+JSON
+}
+
+candidate_query_names() {
+  local sock="$1"
+  local repo="$2"
+  python3 - <<'PY' "$sock" "$repo"
+import json
+import socket
+import sys
+
+sock_path = sys.argv[1]
+repo = sys.argv[2]
+
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock_path)
+s.sendall((json.dumps(["query", repo, {"fields": ["name"]}]) + "\n").encode())
+resp = s.recv(1024 * 1024).decode().strip()
+print(resp)
+s.close()
+PY
 }
 
 bench_baseline() {
@@ -33,17 +77,45 @@ bench_baseline() {
   mkdir -p "$statedir"
   mk_workload "$repo" 2000
 
-  # Baseline process-level startup+query timing as an initial benchmark.
-  WATCHMAN_TEST_STATE_DIR="$statedir" /usr/bin/time -v watchman --no-site-spawner --no-save-state --unix-listener-path="$sock" --statefile="$statefile" --foreground --logfile="$RUN_DIR/watchman.log" >"$RUN_DIR/watchman.stdout" 2>"$RUN_DIR/watchman.time" &
+  WATCHMAN_TEST_STATE_DIR="$statedir" watchman --no-site-spawner --no-save-state --unix-listener-path="$sock" --statefile="$statefile" --foreground --logfile="$RUN_DIR/watchman.log" >"$RUN_DIR/watchman.stdout" 2>&1 &
   local pid=$!
   sleep 1
 
-  WATCHMAN_TEST_STATE_DIR="$statedir" watchman --no-site-spawner -j --unix-listener-path="$sock" <<JSON >"$RUN_DIR/watchman.query"
-["watch-project", "$repo"]
-JSON
-  WATCHMAN_TEST_STATE_DIR="$statedir" watchman --no-site-spawner -j --unix-listener-path="$sock" <<JSON >>"$RUN_DIR/watchman.query"
-["query", "$repo", {"fields":["name"], "since":"n:bench"}]
-JSON
+  local rss_kb="$(proc_rss_kb "$pid")"
+  echo "[\"watch-project\", \"$repo\"]" >"$RUN_DIR/watch-project.request.json"
+  local t0 t1 watch_ms query_ms
+  t0="$(date +%s%N)"
+  WATCHMAN_TEST_STATE_DIR="$statedir" watchman --no-site-spawner -j --unix-listener-path="$sock" <"$RUN_DIR/watch-project.request.json" >"$RUN_DIR/watchman.watch-project.json"
+  t1="$(date +%s%N)"
+  watch_ms=$(((t1 - t0) / 1000000))
+  python3 - <<'PY' "$RUN_DIR/watchman.watch-project.json"
+import json
+import sys
+with open(sys.argv[1], 'r', encoding='utf-8') as f:
+    data = json.load(f)
+if "error" in data:
+    raise SystemExit(f"watchman watch-project failed: {data['error']}")
+PY
+
+  t0="$(date +%s%N)"
+  baseline_query_names "$sock" "$statedir" "$repo" >/dev/null
+  t1="$(date +%s%N)"
+  query_ms=$(((t1 - t0) / 1000000))
+
+  baseline_query_names "$sock" "$statedir" "$repo" >"$RUN_DIR/watchman.query"
+
+  local expected_count
+  expected_count="$(find "$repo" -type f | wc -l | tr -d ' ')"
+  local reported_count
+  reported_count="$(python3 - <<'PY' "$RUN_DIR/watchman.query"
+import json
+import sys
+with open(sys.argv[1], 'r', encoding='utf-8') as f:
+    data = json.load(f)
+files = data.get('files', [])
+print(len(files))
+PY
+)"
 
   kill "$pid" || true
   wait "$pid" || true
@@ -51,9 +123,21 @@ JSON
   cat >"$out" <<JSON
 {
   "runner": "baseline",
-  "watchman_time_file": "$(basename "$RUN_DIR/watchman.time")",
-  "query_file": "$(basename "$RUN_DIR/watchman.query")",
-  "notes": "Initial benchmark stub; will expand with latency percentiles and accuracy metrics"
+  "rss_kb": $(json_int "$rss_kb"),
+  "watch_project_ms": $(json_int "$watch_ms"),
+  "query_ms": $(json_int "$query_ms"),
+  "expected_item_count": $(json_int "$expected_count"),
+  "reported_item_count": $(json_int "$reported_count"),
+  "accuracy_ratio": $(python3 - <<'PY' "$expected_count" "$reported_count"
+import sys
+expected = int(sys.argv[1])
+reported = int(sys.argv[2])
+if expected == 0:
+    print("1.0")
+else:
+    print(f"{reported/expected:.6f}")
+PY
+)
 }
 JSON
 
@@ -64,33 +148,64 @@ bench_candidate() {
   mkdir -p "$RUN_DIR"
   local out="$RUN_DIR/candidate.json"
   local repo="$RUN_DIR/repo-candidate"
+  local sock="$RUN_DIR/candidate.sock"
   mk_workload "$repo" 2000
 
   cargo build --manifest-path "$ROOT_DIR/Cargo.toml" >/dev/null
 
-  /usr/bin/time -v "$ROOT_DIR/target/debug/watchman-fanotify" --socket "$RUN_DIR/candidate.sock" >"$RUN_DIR/candidate.stdout" 2>"$RUN_DIR/candidate.time" &
+  "$ROOT_DIR/target/debug/watchman-fanotify" --socket "$sock" >"$RUN_DIR/candidate.stdout" 2>&1 &
   local pid=$!
   sleep 1
 
-  python3 - <<'PY' "$RUN_DIR/candidate.sock" "$repo" >"$RUN_DIR/candidate.query"
+  local rss_kb="$(proc_rss_kb "$pid")"
+
+  local t0 t1 watch_ms query_ms
+  t0="$(date +%s%N)"
+  python3 - <<'PY' "$sock" "$repo" >"$RUN_DIR/candidate.watch-project.json"
 import json
 import socket
 import sys
-
 sock_path = sys.argv[1]
 repo = sys.argv[2]
-
-client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-client.connect(sock_path)
-
-def send(cmd):
-    client.sendall((json.dumps(cmd) + "\n").encode())
-    return client.recv(65536).decode().strip()
-
-print(send(["version"]))
-print(send(["watch-project", repo]))
-client.close()
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock_path)
+s.sendall((json.dumps(["watch-project", repo]) + "\n").encode())
+resp = s.recv(1024 * 1024).decode().strip()
+print(resp)
+s.close()
 PY
+  t1="$(date +%s%N)"
+  watch_ms=$(((t1 - t0) / 1000000))
+  python3 - <<'PY' "$RUN_DIR/candidate.watch-project.json"
+import json
+import sys
+with open(sys.argv[1], 'r', encoding='utf-8') as f:
+    data = json.load(f)
+if "error" in data:
+    raise SystemExit(f"candidate watch-project failed: {data['error']}")
+PY
+
+  # Let watcher-rs settle before querying to reduce startup skew.
+  sleep 1
+  t0="$(date +%s%N)"
+  candidate_query_names "$sock" "$repo" >/dev/null
+  t1="$(date +%s%N)"
+  query_ms=$(((t1 - t0) / 1000000))
+
+  candidate_query_names "$sock" "$repo" >"$RUN_DIR/candidate.query"
+
+  local expected_count
+  expected_count="$(find "$repo" -type f | wc -l | tr -d ' ')"
+  local reported_count
+  reported_count="$(python3 - <<'PY' "$RUN_DIR/candidate.query"
+import json
+import sys
+with open(sys.argv[1], 'r', encoding='utf-8') as f:
+    data = json.load(f)
+files = data.get('files', [])
+print(len(files))
+PY
+)"
 
   kill "$pid" || true
   wait "$pid" || true
@@ -98,9 +213,21 @@ PY
   cat >"$out" <<JSON
 {
   "runner": "candidate",
-  "candidate_time_file": "$(basename "$RUN_DIR/candidate.time")",
-  "query_file": "$(basename "$RUN_DIR/candidate.query")",
-  "notes": "Initial benchmark stub; will expand with multi-run perf/memory/accuracy metrics"
+  "rss_kb": $(json_int "$rss_kb"),
+  "watch_project_ms": $(json_int "$watch_ms"),
+  "query_ms": $(json_int "$query_ms"),
+  "expected_item_count": $(json_int "$expected_count"),
+  "reported_item_count": $(json_int "$reported_count"),
+  "accuracy_ratio": $(python3 - <<'PY' "$expected_count" "$reported_count"
+import sys
+expected = int(sys.argv[1])
+reported = int(sys.argv[2])
+if expected == 0:
+    print("1.0")
+else:
+    print(f"{reported/expected:.6f}")
+PY
+)
 }
 JSON
 
@@ -116,26 +243,48 @@ compare_runs() {
   fi
 
   local out="$latest/summary.md"
-  {
-    echo "# Benchmark Summary"
-    echo
-    echo "Run: $(basename "$latest")"
-    echo
-    if [[ -f "$latest/baseline.json" ]]; then
-      echo "- baseline: present"
-    else
-      echo "- baseline: missing"
-    fi
-    if [[ -f "$latest/candidate.json" ]]; then
-      echo "- candidate: present"
-    else
-      echo "- candidate: missing"
-    fi
-    echo
-    echo "This is a scaffold summary. Add parsed RSS/query-latency/accuracy deltas in the next iteration."
-  } >"$out"
+  python3 - <<'PY' "$latest" "$out"
+import json
+import pathlib
+import sys
 
-  echo "[bench] wrote $out"
+run_dir = pathlib.Path(sys.argv[1])
+out = pathlib.Path(sys.argv[2])
+
+baseline_path = run_dir / "baseline.json"
+candidate_path = run_dir / "candidate.json"
+
+baseline = json.loads(baseline_path.read_text()) if baseline_path.exists() else None
+candidate = json.loads(candidate_path.read_text()) if candidate_path.exists() else None
+
+def pct_delta(base, cand):
+    if base in (None, 0):
+        return "n/a"
+    return f"{((cand - base) / base) * 100:.2f}%"
+
+lines = ["# Benchmark Summary", "", f"Run: {run_dir.name}", ""]
+
+if baseline is None or candidate is None:
+    lines.append("- baseline or candidate result missing")
+else:
+    metrics = [
+        ("rss_kb", "RSS (KB)"),
+        ("watch_project_ms", "watch-project latency (ms)"),
+        ("query_ms", "query latency (ms)"),
+        ("accuracy_ratio", "accuracy ratio (reported/expected)"),
+    ]
+    lines.extend([
+        "| Metric | Baseline | Candidate | Delta (candidate-baseline) |",
+        "|---|---:|---:|---:|",
+    ])
+    for key, label in metrics:
+        b = baseline.get(key)
+        c = candidate.get(key)
+        lines.append(f"| {label} | {b} | {c} | {pct_delta(b, c)} |")
+
+out.write_text("\n".join(lines) + "\n")
+print(f"[bench] wrote {out}")
+PY
 }
 
 case "${1:-run-all}" in

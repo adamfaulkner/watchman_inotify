@@ -1,10 +1,15 @@
+use std::collections::HashSet;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
-use tokio::io::AsyncBufReadExt;
+use bytes::BytesMut;
+use futures_util::StreamExt;
+use serde_bser::de::Bunser;
+use serde_bser::de::SliceRead;
+use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
-use tokio::io::BufReader;
 use tokio::net::UnixListener;
 use tokio::net::UnixStream;
 use tokio::sync::Mutex;
@@ -23,58 +28,225 @@ pub async fn serve(sock_path: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("bind socket {}", sock_path.display()))?;
 
     let state = Arc::new(Mutex::new(ServerState::new()));
+    let watchers: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
 
     loop {
         let (stream, _) = listener.accept().await.context("accept socket client")?;
         let state = Arc::clone(&state);
+        let watchers = Arc::clone(&watchers);
         tokio::spawn(async move {
-            if let Err(err) = handle_client(stream, state).await {
+            if let Err(err) = handle_client(stream, state, watchers).await {
                 eprintln!("client error: {err:#}");
             }
         });
     }
 }
 
-async fn handle_client(stream: UnixStream, state: Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
-    let (reader_half, mut writer_half) = stream.into_split();
-    let mut reader = BufReader::new(reader_half);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireMode {
+    Unknown,
+    Json,
+    Bser,
+}
+
+async fn handle_client(
+    stream: UnixStream,
+    state: Arc<Mutex<ServerState>>,
+    watchers: Arc<Mutex<HashSet<PathBuf>>>,
+) -> anyhow::Result<()> {
+    let (mut reader, mut writer) = stream.into_split();
+    let mut buf = BytesMut::with_capacity(8 * 1024);
+    let mut mode = WireMode::Unknown;
 
     loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .await
-            .context("read command line")?;
+        let mut scratch = [0_u8; 4096];
+        let read = reader.read(&mut scratch).await.context("read socket")?;
         if read == 0 {
             return Ok(());
         }
+        buf.extend_from_slice(&scratch[..read]);
 
-        let parsed: serde_json::Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(_) => {
-                write_response(&mut writer_half, &protocol::error("invalid json command")).await?;
-                continue;
+        if mode == WireMode::Unknown {
+            if let Some(first_non_ws) = buf.iter().copied().find(|b| !b.is_ascii_whitespace()) {
+                mode = if first_non_ws == b'[' || first_non_ws == b'{' {
+                    WireMode::Json
+                } else {
+                    WireMode::Bser
+                };
             }
-        };
+        }
 
-        let response = dispatch_command(parsed, &state).await;
-        write_response(&mut writer_half, &response).await?;
+        loop {
+            let parsed = match mode {
+                WireMode::Unknown => None,
+                WireMode::Json => take_json_request(&mut buf)?,
+                WireMode::Bser => take_bser_request(&mut buf)?,
+            };
+
+            let Some(input) = parsed else {
+                break;
+            };
+
+            let response = dispatch_command(input, &state, &watchers).await;
+            write_response(&mut writer, mode, &response).await?;
+        }
+    }
+}
+
+fn take_json_request(buf: &mut BytesMut) -> anyhow::Result<Option<serde_json::Value>> {
+    let Some(pos) = buf.iter().position(|b| *b == b'\n') else {
+        return Ok(None);
+    };
+    let line = buf.split_to(pos + 1);
+    let text = std::str::from_utf8(&line)
+        .context("json request is not utf8")?
+        .trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+
+    let parsed = serde_json::from_str::<serde_json::Value>(text).context("invalid json command")?;
+    Ok(Some(parsed))
+}
+
+fn take_bser_request(buf: &mut BytesMut) -> anyhow::Result<Option<serde_json::Value>> {
+    let mut bunser = Bunser::new(SliceRead::new(buf.as_ref()));
+
+    let pdu = match bunser.read_pdu() {
+        Ok(pdu) => pdu,
+        Err(err) => {
+            // Behave like watchman_client's splitter: wait for at least a minimal frame before erroring.
+            const MIN_FRAME: usize = 16;
+            if buf.len() < MIN_FRAME {
+                buf.reserve(MIN_FRAME - buf.len());
+                return Ok(None);
+            }
+            return Err(anyhow::anyhow!("invalid bser frame: {err}"));
+        }
+    };
+
+    let total_size = (pdu.start + pdu.len) as usize;
+    if buf.len() < total_size {
+        buf.reserve(total_size - buf.len());
+        return Ok(None);
+    }
+
+    let frame = buf.split_to(total_size).freeze();
+    let parsed = serde_bser::from_slice::<serde_bser::value::Value>(&frame)
+        .context("failed to decode bser request")?;
+    let parsed = bser_value_to_json(parsed);
+    Ok(Some(parsed))
+}
+
+fn bser_value_to_json(value: serde_bser::value::Value) -> serde_json::Value {
+    match value {
+        serde_bser::value::Value::Array(items) => serde_json::Value::Array(
+            items
+                .into_iter()
+                .map(bser_value_to_json)
+                .collect::<Vec<_>>(),
+        ),
+        serde_bser::value::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, bser_value_to_json(v)))
+                .collect::<serde_json::Map<_, _>>(),
+        ),
+        serde_bser::value::Value::ByteString(bs) => {
+            serde_json::Value::String(String::from_utf8_lossy(bs.as_bytes()).to_string())
+        }
+        serde_bser::value::Value::Utf8String(s) => serde_json::Value::String(s),
+        serde_bser::value::Value::Integer(i) => serde_json::Value::Number(i.into()),
+        serde_bser::value::Value::Real(f) => serde_json::Number::from_f64(f)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+        serde_bser::value::Value::Bool(b) => serde_json::Value::Bool(b),
+        serde_bser::value::Value::Null => serde_json::Value::Null,
     }
 }
 
 async fn write_response(
     writer: &mut tokio::net::unix::OwnedWriteHalf,
+    mode: WireMode,
     value: &serde_json::Value,
 ) -> anyhow::Result<()> {
-    let mut out = serde_json::to_vec(value).context("serialize response")?;
-    out.push(b'\n');
-    writer.write_all(&out).await.context("write response")?;
-    Ok(())
+    match mode {
+        WireMode::Unknown => Ok(()),
+        WireMode::Json => {
+            let mut out = serde_json::to_vec(value).context("serialize json response")?;
+            out.push(b'\n');
+            writer
+                .write_all(&out)
+                .await
+                .context("write json response")?;
+            Ok(())
+        }
+        WireMode::Bser => {
+            let mut out = Vec::new();
+            serde_bser::ser::serialize(&mut out, value).context("serialize bser response")?;
+            writer
+                .write_all(&out)
+                .await
+                .context("write bser response")?;
+            Ok(())
+        }
+    }
+}
+
+async fn ensure_root_watcher(
+    root: PathBuf,
+    state: &Arc<Mutex<ServerState>>,
+    watchers: &Arc<Mutex<HashSet<PathBuf>>>,
+) {
+    {
+        let lock = watchers.lock().await;
+        if lock.contains(&root) {
+            return;
+        }
+    }
+
+    let mut lock = watchers.lock().await;
+    if lock.contains(&root) {
+        return;
+    }
+    lock.insert(root.clone());
+    drop(lock);
+
+    let root_for_task = root.clone();
+    let state_for_task = Arc::clone(state);
+    let root_for_open = root.to_string_lossy().to_string();
+
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build watcher runtime");
+
+        rt.block_on(async move {
+            let mut watch = match wtr_watcher::Watch::try_new(&root_for_open) {
+                Ok(w) => w,
+                Err(err) => {
+                    eprintln!(
+                        "watcher-rs failed to open for {}: {err}",
+                        root_for_task.display()
+                    );
+                    return;
+                }
+            };
+
+            while let Some(ev) = watch.next().await {
+                let mut guard = state_for_task.lock().await;
+                let _ = guard.record_event(&root_for_task, &ev.path_name);
+                if let Some(assoc) = ev.associated_path_name.as_deref() {
+                    let _ = guard.record_event(&root_for_task, assoc);
+                }
+            }
+        });
+    });
 }
 
 async fn dispatch_command(
     input: serde_json::Value,
     state: &Arc<Mutex<ServerState>>,
+    watchers: &Arc<Mutex<HashSet<PathBuf>>>,
 ) -> serde_json::Value {
     match protocol::parse_command(&input) {
         Command::Version => protocol::ok_with(serde_json::json!({
@@ -88,12 +260,20 @@ async fn dispatch_command(
             }
         })),
         Command::WatchProject { path } => {
-            let mut lock = state.lock().await;
-            match lock.watch_project(Path::new(&path)) {
-                Ok(result) => protocol::ok_with(serde_json::json!({
-                    "watch": result.watch.display().to_string(),
-                    "relative_path": result.relative_path,
-                })),
+            let watch_result = {
+                let mut lock = state.lock().await;
+                lock.watch_project(Path::new(&path))
+            };
+
+            match watch_result {
+                Ok(result) => {
+                    ensure_root_watcher(result.watch.clone(), state, watchers).await;
+                    protocol::ok_with(serde_json::json!({
+                        "watch": result.watch.display().to_string(),
+                        "relative_path": result.relative_path,
+                        "watcher": "watchman-fanotify",
+                    }))
+                }
                 Err(err) => protocol::error(&format!("watch-project failed: {err}")),
             }
         }
@@ -103,7 +283,7 @@ async fn dispatch_command(
                 Ok(result) => protocol::ok_with(serde_json::json!({
                     "clock": result.clock,
                     "is_fresh_instance": result.is_fresh_instance,
-                    "files": result.files.into_iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>()
+                    "files": result.files
                 })),
                 Err(err) => protocol::error(&format!("query failed: {err}")),
             }

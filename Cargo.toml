@@ -5,7 +5,12 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.97"
+bytes = "1.10.1"
 clap = { version = "4.5.31", features = ["derive"] }
+futures-util = "0.3.31"
 serde = { version = "1.0.219", features = ["derive"] }
+serde_bser = "0.4.0"
 serde_json = "1.0.140"
 tokio = { version = "1.44.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time", "io-util"] }
+wtr-watcher = { path = "../watcher", default-features = false, features = ["serde"] }
+tokio-util = { version = "0.7.13", features = ["codec"] }

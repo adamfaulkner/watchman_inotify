@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -26,16 +27,10 @@ pub struct ServerState {
 #[derive(Debug, Default)]
 struct RootState {
     clock: u64,
-    snapshot: HashMap<String, FileSig>,
+    known_files: HashSet<String>,
     changes: Vec<(u64, String)>,
     named_cursors: HashMap<String, u64>,
     triggers: HashSet<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileSig {
-    len: u64,
-    modified_nanos: Option<u128>,
 }
 
 enum SinceSpec {
@@ -74,29 +69,29 @@ impl ServerState {
             .get_mut(&canonical)
             .expect("root must exist after ensure_root");
 
-        let current_snapshot = scan_files(&canonical)?;
-        let changed = changed_paths(&root.snapshot, &current_snapshot);
-        root.snapshot = current_snapshot;
-
+        // Reconcile on-disk state in case watcher events were delayed/missed.
+        let current_files = scan_files(&canonical)?;
+        let changed = changed_entries(&root.known_files, &current_files);
         if !changed.is_empty() {
             root.clock = root.clock.saturating_add(1);
-            let tick = root.clock;
             for path in changed {
-                root.changes.push((tick, path));
+                root.changes.push((root.clock, path));
             }
             if root.changes.len() > 50_000 {
                 let keep_from = root.changes.len() - 50_000;
                 root.changes.drain(0..keep_from);
             }
+            root.known_files = current_files;
         }
 
         let since_spec = parse_since_spec(since);
         let (is_fresh_instance, files) = match since_spec {
-            SinceSpec::None => (true, root.snapshot.keys().cloned().collect()),
-            SinceSpec::Unknown => (true, root.snapshot.keys().cloned().collect()),
+            SinceSpec::None | SinceSpec::Unknown => {
+                (true, root.known_files.iter().cloned().collect())
+            }
             SinceSpec::Clock(clock) => {
                 if clock > root.clock {
-                    (true, root.snapshot.keys().cloned().collect())
+                    (true, root.known_files.iter().cloned().collect())
                 } else {
                     (false, changed_since(root, clock))
                 }
@@ -104,7 +99,7 @@ impl ServerState {
             SinceSpec::Named(name) => {
                 let previous = root.named_cursors.insert(name, root.clock);
                 match previous {
-                    None => (true, root.snapshot.keys().cloned().collect()),
+                    None => (true, root.known_files.iter().cloned().collect()),
                     Some(clock) => (false, changed_since(root, clock)),
                 }
             }
@@ -117,6 +112,39 @@ impl ServerState {
             is_fresh_instance,
             files,
         })
+    }
+
+    pub fn record_event(
+        &mut self,
+        root_path: &Path,
+        event_path: &str,
+    ) -> Result<(), std::io::Error> {
+        let canonical = root_path.canonicalize()?;
+        self.ensure_root(&canonical)?;
+        let Some(relative) = normalize_event_path(&canonical, event_path) else {
+            return Ok(());
+        };
+
+        let root = self
+            .roots
+            .get_mut(&canonical)
+            .expect("root must exist after ensure_root");
+
+        root.clock = root.clock.saturating_add(1);
+        root.changes.push((root.clock, relative.clone()));
+        if root.changes.len() > 50_000 {
+            let keep_from = root.changes.len() - 50_000;
+            root.changes.drain(0..keep_from);
+        }
+
+        let abs = canonical.join(&relative);
+        if abs.exists() {
+            root.known_files.insert(relative);
+        } else {
+            root.known_files.remove(&relative);
+        }
+
+        Ok(())
     }
 
     pub fn list_triggers(&mut self, requested_path: &Path) -> Result<Vec<String>, std::io::Error> {
@@ -165,12 +193,12 @@ impl ServerState {
         if self.roots.contains_key(root) {
             return Ok(());
         }
-        let snapshot = scan_files(root)?;
+        let known_files = scan_files(root)?;
         self.roots.insert(
             root.to_path_buf(),
             RootState {
                 clock: 1,
-                snapshot,
+                known_files,
                 ..RootState::default()
             },
         );
@@ -200,41 +228,28 @@ fn changed_since(root: &RootState, since_clock: u64) -> Vec<String> {
     uniq.into_iter().collect()
 }
 
-fn changed_paths(old: &HashMap<String, FileSig>, new: &HashMap<String, FileSig>) -> Vec<String> {
-    let mut changed = BTreeSet::new();
-
-    for (path, sig) in new {
-        match old.get(path) {
-            None => {
-                changed.insert(path.clone());
-            }
-            Some(prev) if prev != sig => {
-                changed.insert(path.clone());
-            }
-            Some(_) => {}
+fn changed_entries(old: &HashSet<String>, new: &HashSet<String>) -> Vec<String> {
+    let mut uniq = BTreeSet::new();
+    for path in new {
+        if !old.contains(path) {
+            uniq.insert(path.clone());
         }
     }
-
-    for path in old.keys() {
-        if !new.contains_key(path) {
-            changed.insert(path.clone());
+    for path in old {
+        if !new.contains(path) {
+            uniq.insert(path.clone());
         }
     }
-
-    changed.into_iter().collect()
+    uniq.into_iter().collect()
 }
 
-fn scan_files(root: &Path) -> Result<HashMap<String, FileSig>, std::io::Error> {
-    let mut out = HashMap::new();
+fn scan_files(root: &Path) -> Result<HashSet<String>, std::io::Error> {
+    let mut out = HashSet::new();
     walk_dir(root, root, &mut out)?;
     Ok(out)
 }
 
-fn walk_dir(
-    root: &Path,
-    current: &Path,
-    out: &mut HashMap<String, FileSig>,
-) -> Result<(), std::io::Error> {
+fn walk_dir(root: &Path, current: &Path, out: &mut HashSet<String>) -> Result<(), std::io::Error> {
     for entry in fs::read_dir(current)? {
         let entry = entry?;
         let path = entry.path();
@@ -247,25 +262,35 @@ fn walk_dir(
             continue;
         }
 
-        let meta = entry.metadata()?;
-        let rel = relative.to_string_lossy().to_string();
-        out.insert(
-            rel,
-            FileSig {
-                len: meta.len(),
-                modified_nanos: meta
-                    .modified()
-                    .ok()
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|dur| dur.as_nanos()),
-            },
-        );
+        out.insert(relative.to_string_lossy().to_string());
 
+        let meta = entry.metadata()?;
         if meta.is_dir() {
             walk_dir(root, &path, out)?;
         }
     }
     Ok(())
+}
+
+fn normalize_event_path(root: &Path, event_path: &str) -> Option<String> {
+    let input = Path::new(event_path);
+    let mut relative = if input.is_absolute() {
+        input.strip_prefix(root).ok()?.to_path_buf()
+    } else {
+        input.to_path_buf()
+    };
+
+    // Remove leading ./ style components.
+    relative = relative
+        .components()
+        .filter(|c| *c != Component::CurDir)
+        .collect::<PathBuf>();
+
+    if relative.as_os_str().is_empty() || should_exclude(&relative) {
+        return None;
+    }
+
+    Some(relative.to_string_lossy().to_string())
 }
 
 fn should_exclude(relative: &Path) -> bool {
@@ -313,6 +338,10 @@ mod tests {
             .expect("first query should succeed");
 
         fs::write(base.join("a.txt"), "two\n").expect("modify file");
+        state
+            .record_event(&base, &base.join("a.txt").to_string_lossy())
+            .expect("record event");
+
         let second = state
             .query(&base, Some(&first.clock))
             .expect("second query should succeed");
@@ -335,6 +364,9 @@ mod tests {
         assert!(first.is_fresh_instance);
 
         fs::write(base.join("b.txt"), "two\n").expect("write file");
+        state
+            .record_event(&base, &base.join("b.txt").to_string_lossy())
+            .expect("record event");
         let second = state
             .query(&base, Some("n:bench"))
             .expect("query should succeed");
@@ -360,6 +392,24 @@ mod tests {
             .expect("remove trigger");
         let triggers = state.list_triggers(&base).expect("list triggers");
         assert!(triggers.is_empty());
+
+        fs::remove_dir_all(base).expect("cleanup temp root");
+    }
+
+    #[test]
+    fn ignores_internal_vcs_paths() {
+        let base = make_repo("state-ignore");
+        fs::create_dir_all(base.join(".git")).expect("create .git dir");
+        fs::write(base.join(".git").join("index"), "x\n").expect("write .git/index");
+
+        let mut state = ServerState::new();
+        state.watch_project(&base).expect("watch project");
+        state
+            .record_event(&base, &base.join(".git").join("index").to_string_lossy())
+            .expect("record event");
+
+        let response = state.query(&base, Some("c:0")).expect("query");
+        assert!(!response.files.iter().any(|p| p.starts_with(".git")));
 
         fs::remove_dir_all(base).expect("cleanup temp root");
     }
