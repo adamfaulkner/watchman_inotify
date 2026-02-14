@@ -6,6 +6,8 @@ ART_DIR="$ROOT_DIR/artifacts/benchmarks"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 RUN_DIR="$ART_DIR/$RUN_ID"
 BENCH_FILE_COUNT="${BENCH_FILE_COUNT:-2000}"
+BENCH_CANDIDATE_USE_SUDO="${BENCH_CANDIDATE_USE_SUDO:-0}"
+BENCH_CANDIDATE_PERSIST_STATE="${BENCH_CANDIDATE_PERSIST_STATE:-0}"
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -27,6 +29,52 @@ mk_workload() {
 proc_rss_kb() {
   local pid="$1"
   ps -o rss= -p "$pid" | tr -d ' '
+}
+
+resolve_daemon_pid() {
+  local root_pid="$1"
+  local name_hint="$2"
+  python3 - <<'PY' "$root_pid" "$name_hint"
+import os
+import sys
+
+root = int(sys.argv[1])
+hint = sys.argv[2]
+
+children = {}
+for pid in filter(str.isdigit, os.listdir('/proc')):
+    try:
+        with open(f'/proc/{pid}/stat', 'r', encoding='utf-8') as f:
+            st = f.read().split()
+        ppid = int(st[3])
+    except Exception:
+        continue
+    children.setdefault(ppid, []).append(int(pid))
+
+desc = []
+q = [root]
+while q:
+    p = q.pop(0)
+    for c in children.get(p, []):
+        desc.append(c)
+        q.append(c)
+
+candidates = [root] + desc
+named = []
+for p in candidates:
+    try:
+        with open(f'/proc/{p}/comm', 'r', encoding='utf-8') as f:
+            name = f.read().strip()
+    except Exception:
+        continue
+    if hint in name:
+        named.append(p)
+
+if named:
+    print(named[-1])
+else:
+    print(root)
+PY
 }
 
 json_int() {
@@ -92,9 +140,11 @@ bench_baseline() {
   mk_workload "$repo" "$BENCH_FILE_COUNT"
 
   WATCHMAN_TEST_STATE_DIR="$statedir" watchman --no-site-spawner --no-save-state --unix-listener-path="$sock" --statefile="$statefile" --foreground --logfile="$RUN_DIR/watchman.log" >"$RUN_DIR/watchman.stdout" 2>&1 &
-  local pid=$!
+  local pid_wrap=$!
   sleep 1
 
+  local pid
+  pid="$(resolve_daemon_pid "$pid_wrap" "watchman")"
   local rss_kb="$(proc_rss_kb "$pid")"
   echo "[\"watch-project\", \"$repo\"]" >"$RUN_DIR/watch-project.request.json"
   local t0 t1 watch_ms query_ms
@@ -131,8 +181,8 @@ print(len(files))
 PY
 )"
 
-  kill "$pid" || true
-  wait "$pid" || true
+  kill "$pid_wrap" || true
+  wait "$pid_wrap" || true
 
   cat >"$out" <<JSON
 {
@@ -167,10 +217,28 @@ bench_candidate() {
 
   cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" >/dev/null
 
-  "$ROOT_DIR/target/release/watchman-fanotify" --socket "$sock" >"$RUN_DIR/candidate.stdout" 2>&1 &
-  local pid=$!
+  local -a candidate_cmd=("$ROOT_DIR/target/release/watchman-fanotify" "--socket" "$sock")
+  if [[ "$BENCH_CANDIDATE_USE_SUDO" == "1" ]]; then
+    candidate_cmd=(
+      sudo -n env
+      "WATCHMAN_FANOTIFY_PERSIST_STATE=$BENCH_CANDIDATE_PERSIST_STATE"
+      "${candidate_cmd[@]}"
+    )
+  fi
+  if [[ "$BENCH_CANDIDATE_USE_SUDO" == "1" ]]; then
+    "${candidate_cmd[@]}" >"$RUN_DIR/candidate.stdout" 2>&1 &
+  else
+    WATCHMAN_FANOTIFY_PERSIST_STATE="$BENCH_CANDIDATE_PERSIST_STATE" \
+      "${candidate_cmd[@]}" >"$RUN_DIR/candidate.stdout" 2>&1 &
+  fi
+  local pid_wrap=$!
   sleep 1
+  if [[ "$BENCH_CANDIDATE_USE_SUDO" == "1" ]]; then
+    sudo -n chmod 666 "$sock"
+  fi
 
+  local pid
+  pid="$(resolve_daemon_pid "$pid_wrap" "watchman-fanoti")"
   local rss_kb="$(proc_rss_kb "$pid")"
 
   local t0 t1 watch_ms query_ms
@@ -221,8 +289,8 @@ print(len(files))
 PY
 )"
 
-  kill "$pid" || true
-  wait "$pid" || true
+  kill "$pid_wrap" || true
+  wait "$pid_wrap" || true
 
   cat >"$out" <<JSON
 {

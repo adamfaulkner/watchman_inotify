@@ -301,15 +301,14 @@ async fn run_watcher_session(
     backends: &Arc<Mutex<HashMap<PathBuf, String>>>,
     telemetry: &Arc<Telemetry>,
 ) -> anyhow::Result<()> {
-    let selected_backend = detect_backend_for_root(root);
+    let root_text = root.to_string_lossy().to_string();
+    let mut watch = wtr_watcher::Watch::try_new(&root_text)
+        .map_err(|err| anyhow::anyhow!("open watcher failed: {err}"))?;
+    let mut selected_backend = detect_backend_from_open_fds();
     {
         let mut lock = backends.lock().await;
         lock.insert(root.to_path_buf(), selected_backend.clone());
     }
-
-    let root_text = root.to_string_lossy().to_string();
-    let mut watch = wtr_watcher::Watch::try_new(&root_text)
-        .map_err(|err| anyhow::anyhow!("open watcher failed: {err}"))?;
 
     log_event(
         "watcher_session_started",
@@ -321,6 +320,19 @@ async fn run_watcher_session(
 
     while let Some(ev) = watch.next().await {
         if matches!(ev.path_type, wtr_watcher::PathType::Watcher) {
+            let runtime_backend = detect_backend_from_open_fds();
+            if runtime_backend != selected_backend {
+                selected_backend = runtime_backend.clone();
+                let mut lock = backends.lock().await;
+                lock.insert(root.to_path_buf(), runtime_backend.clone());
+                log_event(
+                    "watcher_backend_detected",
+                    &[
+                        ("root", root.display().to_string()),
+                        ("selected_backend", runtime_backend),
+                    ],
+                );
+            }
             log_event(
                 "watcher_internal_event",
                 &[
@@ -345,51 +357,32 @@ async fn run_watcher_session(
 }
 
 #[cfg(target_os = "linux")]
-fn detect_backend_for_root(root: &Path) -> String {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let root_c = match CString::new(root.as_os_str().as_bytes()) {
-        Ok(v) => v,
-        Err(_) => return "inotify-fallback".to_string(),
+fn detect_backend_from_open_fds() -> String {
+    let Ok(read_dir) = std::fs::read_dir("/proc/self/fd") else {
+        return "unknown".to_string();
     };
-
-    // Mirror watcher's fanotify-first behavior with a direct syscall probe.
-    let fanotify_fd = unsafe {
-        libc::fanotify_init(
-            libc::FAN_CLOEXEC | libc::FAN_NONBLOCK | libc::FAN_CLASS_NOTIF,
-            (libc::O_RDONLY | libc::O_CLOEXEC) as u32,
-        )
-    };
-    if fanotify_fd < 0 {
-        return "inotify-fallback".to_string();
+    let mut saw_inotify = false;
+    for entry in read_dir.flatten() {
+        let Ok(link) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        let text = link.to_string_lossy();
+        if text.contains("anon_inode:[fanotify]") {
+            return "fanotify".to_string();
+        }
+        if text.contains("anon_inode:inotify") || text.contains("anon_inode:[inotify]") {
+            saw_inotify = true;
+        }
     }
-
-    let mark_ok = unsafe {
-        libc::fanotify_mark(
-            fanotify_fd,
-            libc::FAN_MARK_ADD | libc::FAN_MARK_ONLYDIR,
-            libc::FAN_CREATE
-                | libc::FAN_MODIFY
-                | libc::FAN_DELETE
-                | libc::FAN_MOVED_FROM
-                | libc::FAN_MOVED_TO,
-            libc::AT_FDCWD,
-            root_c.as_ptr(),
-        )
-    };
-    unsafe {
-        libc::close(fanotify_fd);
-    }
-    if mark_ok == 0 {
-        "fanotify".to_string()
-    } else {
+    if saw_inotify {
         "inotify-fallback".to_string()
+    } else {
+        "unknown".to_string()
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn detect_backend_for_root(_root: &Path) -> String {
+fn detect_backend_from_open_fds() -> String {
     "non-linux-fallback".to_string()
 }
 

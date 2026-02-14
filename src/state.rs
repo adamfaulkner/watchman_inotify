@@ -46,6 +46,7 @@ pub struct ServerState {
     max_changes: usize,
     max_named_cursors: usize,
     max_triggers: usize,
+    persist_state: bool,
 }
 
 #[derive(Debug)]
@@ -80,7 +81,7 @@ enum SinceSpec {
 
 impl ServerState {
     pub fn new() -> Self {
-        Self::with_limits(
+        Self::with_limits_and_persistence(
             std::env::var("WATCHMAN_FANOTIFY_MAX_CHANGES")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -93,10 +94,25 @@ impl ServerState {
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(1_024),
+            persistence_enabled_from_env(),
         )
     }
 
     pub fn with_limits(max_changes: usize, max_named_cursors: usize, max_triggers: usize) -> Self {
+        Self::with_limits_and_persistence(
+            max_changes,
+            max_named_cursors,
+            max_triggers,
+            persistence_enabled_from_env(),
+        )
+    }
+
+    pub fn with_limits_and_persistence(
+        max_changes: usize,
+        max_named_cursors: usize,
+        max_triggers: usize,
+        persist_state: bool,
+    ) -> Self {
         let max_changes = std::env::var("WATCHMAN_FANOTIFY_MAX_CHANGES")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -114,6 +130,7 @@ impl ServerState {
             max_changes,
             max_named_cursors,
             max_triggers,
+            persist_state,
         }
     }
 
@@ -156,7 +173,7 @@ impl ServerState {
             SinceSpec::Named(name) => {
                 let previous = root.named_cursors.insert(name.clone(), root.clock);
                 touch_named_cursor(root, &name, self.max_named_cursors);
-                persist_root_state(root)?;
+                maybe_persist_root_state(self.persist_state, root)?;
                 match previous {
                     None => (true, root.known_files.iter().cloned().collect()),
                     Some(clock) => (false, changed_since(root, clock)),
@@ -203,7 +220,7 @@ impl ServerState {
             root.known_files.remove(&relative);
         }
 
-        persist_root_state(root)?;
+        maybe_persist_root_state(self.persist_state, root)?;
         Ok(())
     }
 
@@ -244,7 +261,7 @@ impl ServerState {
                 command,
             },
         );
-        persist_root_state(root)?;
+        maybe_persist_root_state(self.persist_state, root)?;
         Ok(())
     }
 
@@ -283,7 +300,7 @@ impl ServerState {
             .get_mut(&canonical)
             .expect("root must exist after ensure_root");
         root.triggers.remove(name);
-        persist_root_state(root)?;
+        maybe_persist_root_state(self.persist_state, root)?;
         Ok(())
     }
 
@@ -293,12 +310,14 @@ impl ServerState {
         }
 
         let state_file = root_state_file(root);
-        if let Some(parent) = state_file.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let (clock, known_files, changes, named_cursors, named_cursor_order, triggers) = if self
+            .persist_state
+        {
+            if let Some(parent) = state_file.parent() {
+                fs::create_dir_all(parent)?;
+            }
 
-        let loaded = load_persisted_state(&state_file)?;
-        let (clock, known_files, changes, named_cursors, named_cursor_order, triggers) =
+            let loaded = load_persisted_state(&state_file)?;
             if let Some(data) = loaded {
                 // One-time startup reconciliation; query-time fallback is intentionally avoided.
                 let current = scan_files(root)?;
@@ -328,7 +347,17 @@ impl ServerState {
                     VecDeque::new(),
                     HashMap::new(),
                 )
-            };
+            }
+        } else {
+            (
+                1,
+                scan_files(root)?,
+                Vec::new(),
+                HashMap::new(),
+                VecDeque::new(),
+                HashMap::new(),
+            )
+        };
 
         let root_state = RootState {
             state_file,
@@ -339,9 +368,19 @@ impl ServerState {
             named_cursor_order,
             triggers,
         };
-        persist_root_state(&root_state)?;
+        maybe_persist_root_state(self.persist_state, &root_state)?;
         self.roots.insert(root.to_path_buf(), root_state);
         Ok(())
+    }
+}
+
+fn persistence_enabled_from_env() -> bool {
+    match std::env::var("WATCHMAN_FANOTIFY_PERSIST_STATE") {
+        Ok(v) => {
+            let normalized = v.trim().to_ascii_lowercase();
+            !matches!(normalized.as_str(), "0" | "false" | "off" | "no")
+        }
+        Err(_) => true,
     }
 }
 
@@ -382,6 +421,13 @@ fn persist_root_state(root: &RootState) -> io::Result<()> {
     let serialized = serde_json::to_vec_pretty(&data)
         .map_err(|err| io::Error::other(format!("serialize state: {err}")))?;
     fs::write(&root.state_file, serialized)
+}
+
+fn maybe_persist_root_state(persist_state: bool, root: &RootState) -> io::Result<()> {
+    if persist_state {
+        persist_root_state(root)?;
+    }
+    Ok(())
 }
 
 fn touch_named_cursor(root: &mut RootState, cursor: &str, max_named_cursors: usize) {
@@ -785,6 +831,34 @@ mod tests {
             "internal state file leaked into query files: {:?}",
             q.files
         );
+
+        fs::remove_dir_all(base).expect("cleanup");
+    }
+
+    #[test]
+    fn disabled_persistence_does_not_write_state_or_reload_triggers() {
+        let base = make_repo("state-no-persist");
+        fs::create_dir_all(base.join(".jj")).expect("create .jj");
+        let state_path = root_state_file(&base);
+
+        {
+            let mut state = ServerState::with_limits_and_persistence(50_000, 4_096, 1_024, false);
+            state.watch_project(&base).expect("watch");
+            state
+                .register_trigger(&base, "t-no-persist", None)
+                .expect("register trigger");
+        }
+
+        assert!(
+            !state_path.exists(),
+            "state file should not be created when persistence is disabled"
+        );
+
+        {
+            let mut state = ServerState::with_limits_and_persistence(50_000, 4_096, 1_024, false);
+            let triggers = state.list_triggers(&base).expect("list triggers");
+            assert!(triggers.is_empty(), "triggers should not persist");
+        }
 
         fs::remove_dir_all(base).expect("cleanup");
     }
