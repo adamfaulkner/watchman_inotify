@@ -1,5 +1,9 @@
 use std::ffi::OsStr;
 use std::io;
+use std::io::BufRead;
+use std::io::BufReader;
+use std::io::Write;
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::Path;
 use std::process::Command;
 use std::process::Output;
@@ -66,6 +70,30 @@ fn wait_for_socket(path: &Path) {
         thread::sleep(Duration::from_millis(50));
     }
     panic!("socket not created in time: {}", path.display());
+}
+
+fn socket_query(sock: &Path, repo: &Path) -> serde_json::Value {
+    let mut stream = StdUnixStream::connect(sock).expect("connect to daemon socket");
+    let request = serde_json::json!([
+        "query",
+        repo.to_string_lossy(),
+        { "fields": ["name"], "since": "c:0" }
+    ]);
+    let line = format!(
+        "{}\n",
+        serde_json::to_string(&request).expect("encode request")
+    );
+    stream
+        .write_all(line.as_bytes())
+        .expect("write query request");
+    stream.flush().expect("flush query request");
+
+    let mut reader = BufReader::new(stream);
+    let mut response_line = String::new();
+    reader
+        .read_line(&mut response_line)
+        .expect("read query response");
+    serde_json::from_str(&response_line).expect("parse query response")
 }
 
 #[test]
@@ -142,8 +170,66 @@ fn jj_watchman_e2e_status_and_query_changed_files() {
     );
 
     std::fs::write(repo.join("hello.txt"), "hello\n").expect("write hello file");
+    let track = run_with_timeout(
+        "jj",
+        [
+            "--repository",
+            repo.to_str().expect("repo path"),
+            "file",
+            "track",
+            "root:hello.txt",
+        ],
+        &base,
+        Some(&sock),
+        Duration::from_secs(20),
+    )
+    .expect("run jj file track");
+    assert!(
+        track.status.success(),
+        "jj file track failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&track.stdout),
+        String::from_utf8_lossy(&track.stderr)
+    );
+
+    // Prime the previous watchman clock before we mutate the tracked file.
+    let prime = run_with_timeout(
+        "jj",
+        [
+            "--repository",
+            repo.to_str().expect("repo path"),
+            "--config=core.fsmonitor=watchman",
+            "debug",
+            "watchman",
+            "query-changed-files",
+        ],
+        &base,
+        Some(&sock),
+        Duration::from_secs(20),
+    )
+    .expect("run jj debug watchman query-changed-files (prime)");
+    assert!(
+        prime.status.success(),
+        "priming query-changed-files failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&prime.stdout),
+        String::from_utf8_lossy(&prime.stderr)
+    );
+
+    std::fs::write(repo.join("hello.txt"), "hello v2\n").expect("modify hello file");
     // Give watcher-rs callback processing a brief window before querying.
     thread::sleep(Duration::from_millis(250));
+
+    let raw_query = socket_query(&sock, &repo);
+    let raw_files = raw_query
+        .get("files")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let has_hello = raw_files.iter().any(|v| v.as_str() == Some("hello.txt"));
+    assert!(
+        has_hello,
+        "expected daemon query to include hello.txt\nresponse:\n{}",
+        serde_json::to_string_pretty(&raw_query).expect("pretty print response")
+    );
 
     let changed = run_with_timeout(
         "jj",
