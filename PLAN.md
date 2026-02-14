@@ -20,19 +20,21 @@ prefer `fanotify` when available and fall back automatically through `watcher`.
 - `version` and `watch-project` implemented.
 - JSON + BSER request/response handling implemented.
 
-- `Phase 2`: partial
+- `Phase 2`: complete
 - `watcher-rs` integrated and per-root watcher startup implemented.
 - Event path normalization and `.git`/`.jj` filtering implemented.
 - Event-driven state updates implemented.
-- Watcher supervision/restart strategy not yet implemented.
+- Watcher supervision with restart backoff implemented.
+- Watcher lifecycle diagnostics emitted for internal watcher events.
 
-- `Phase 3`: partial
+- `Phase 3`: complete
 - `query` with `since` support implemented.
 - Fresh-instance and unknown-clock behavior implemented.
 - Deterministic sorting implemented.
 - Query-time filesystem reconciliation fallback removed.
 - Durable per-root state persistence implemented (clock/files/changes/cursors/triggers).
 - Startup restoration and persistence unit test coverage added.
+- Added integration tests for unknown/invalid `since` handling and empty delta semantics.
 
 - `Phase 4`: partial
 - `trigger-list`, `trigger`, and `trigger-del` implemented.
@@ -344,6 +346,6 @@ Exit criteria:
 
 1. Add targeted `jj` e2e assertions for sequential mutate/rename/delete and clock progression.
 2. Add malformed-input protocol fixtures and stricter type/optionality checks.
-3. Implement watcher crash detection/restart backoff and backend-selection diagnostics.
+3. Add explicit active-backend diagnostics (fanotify vs fallback) per watched root.
 4. Add stress gates for memory growth, latency, and duplicate/late event handling.
 5. Expand benchmark matrix to small/medium/large/churn workloads with repeated runs and p50/p95 summaries.

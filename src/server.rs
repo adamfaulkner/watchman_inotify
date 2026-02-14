@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use bytes::BytesMut;
@@ -17,6 +18,9 @@ use tokio::sync::Mutex;
 use crate::protocol;
 use crate::protocol::Command;
 use crate::state::ServerState;
+
+const WATCHER_BACKOFF_MIN: Duration = Duration::from_millis(200);
+const WATCHER_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
 pub async fn serve(sock_path: &Path) -> anyhow::Result<()> {
     if sock_path.exists() {
@@ -210,37 +214,79 @@ async fn ensure_root_watcher(
     lock.insert(root.clone());
     drop(lock);
 
-    let root_for_task = root.clone();
-    let state_for_task = Arc::clone(state);
-    let root_for_open = root.to_string_lossy().to_string();
+    start_watcher_supervisor(root, Arc::clone(state));
+}
 
+fn start_watcher_supervisor(root: PathBuf, state: Arc<Mutex<ServerState>>) {
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
+        let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("build watcher runtime");
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                eprintln!(
+                    "watcher supervisor failed to start runtime for {}: {err}",
+                    root.display()
+                );
+                return;
+            }
+        };
 
-        rt.block_on(async move {
-            let mut watch = match wtr_watcher::Watch::try_new(&root_for_open) {
-                Ok(w) => w,
+        let mut backoff = WATCHER_BACKOFF_MIN;
+        loop {
+            let outcome = rt.block_on(run_watcher_session(&root, &state));
+            match outcome {
+                Ok(()) => {
+                    eprintln!(
+                        "watcher session ended for {}; restarting in {:?}",
+                        root.display(),
+                        backoff
+                    );
+                }
                 Err(err) => {
                     eprintln!(
-                        "watcher-rs failed to open for {}: {err}",
-                        root_for_task.display()
+                        "watcher session failed for {}: {err}; restarting in {:?}",
+                        root.display(),
+                        backoff
                     );
-                    return;
-                }
-            };
-
-            while let Some(ev) = watch.next().await {
-                let mut guard = state_for_task.lock().await;
-                let _ = guard.record_event(&root_for_task, &ev.path_name);
-                if let Some(assoc) = ev.associated_path_name.as_deref() {
-                    let _ = guard.record_event(&root_for_task, assoc);
                 }
             }
-        });
+
+            std::thread::sleep(backoff);
+            backoff = std::cmp::min(backoff.saturating_mul(2), WATCHER_BACKOFF_MAX);
+        }
     });
+}
+
+async fn run_watcher_session(root: &Path, state: &Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
+    let root_text = root.to_string_lossy().to_string();
+    let mut watch = wtr_watcher::Watch::try_new(&root_text)
+        .map_err(|err| anyhow::anyhow!("open watcher failed: {err}"))?;
+
+    eprintln!(
+        "watcher session started for {} (linux-backend policy: fanotify-first fallback)",
+        root.display()
+    );
+
+    while let Some(ev) = watch.next().await {
+        if matches!(ev.path_type, wtr_watcher::PathType::Watcher) {
+            eprintln!(
+                "watcher internal event {}: {}",
+                root.display(),
+                ev.path_name
+            );
+            continue;
+        }
+
+        let mut guard = state.lock().await;
+        let _ = guard.record_event(root, &ev.path_name);
+        if let Some(assoc) = ev.associated_path_name.as_deref() {
+            let _ = guard.record_event(root, assoc);
+        }
+    }
+
+    Ok(())
 }
 
 async fn dispatch_command(
