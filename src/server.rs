@@ -338,14 +338,23 @@ async fn dispatch_command(
             let mut lock = state.lock().await;
             match lock.list_triggers(Path::new(&path)) {
                 Ok(triggers) => protocol::ok_with(serde_json::json!({
-                    "triggers": triggers.into_iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>()
+                    "triggers": triggers.into_iter().map(|spec| {
+                        serde_json::json!({
+                            "name": spec.name,
+                            "command": spec.command
+                        })
+                    }).collect::<Vec<_>>()
                 })),
                 Err(err) => protocol::error(&format!("trigger-list failed: {err}")),
             }
         }
-        Command::Trigger { path, name } => {
+        Command::Trigger {
+            path,
+            name,
+            command,
+        } => {
             let mut lock = state.lock().await;
-            match lock.register_trigger(Path::new(&path), &name) {
+            match lock.register_trigger(Path::new(&path), &name, command.clone()) {
                 Ok(()) => protocol::ok_with(serde_json::json!({"triggerid": name})),
                 Err(err) => protocol::error(&format!("trigger failed: {err}")),
             }

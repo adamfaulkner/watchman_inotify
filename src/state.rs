@@ -23,6 +23,12 @@ pub struct QueryResultData {
     pub files: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerSpec {
+    pub name: String,
+    pub command: Option<Vec<String>>,
+}
+
 #[derive(Debug, Default)]
 pub struct ServerState {
     roots: HashMap<PathBuf, RootState>,
@@ -35,7 +41,7 @@ struct RootState {
     known_files: HashSet<String>,
     changes: Vec<(u64, String)>,
     named_cursors: HashMap<String, u64>,
-    triggers: HashSet<String>,
+    triggers: HashMap<String, TriggerSpec>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -45,7 +51,7 @@ struct PersistedRootState {
     known_files: HashSet<String>,
     changes: Vec<(u64, String)>,
     named_cursors: HashMap<String, u64>,
-    triggers: HashSet<String>,
+    triggers: HashMap<String, TriggerSpec>,
 }
 
 enum SinceSpec {
@@ -149,22 +155,26 @@ impl ServerState {
         Ok(())
     }
 
-    pub fn list_triggers(&mut self, requested_path: &Path) -> Result<Vec<String>, std::io::Error> {
+    pub fn list_triggers(
+        &mut self,
+        requested_path: &Path,
+    ) -> Result<Vec<TriggerSpec>, std::io::Error> {
         let canonical = requested_path.canonicalize()?;
         self.ensure_root(&canonical)?;
         let root = self
             .roots
             .get(&canonical)
             .expect("root must exist after ensure_root");
-        let mut names = root.triggers.iter().cloned().collect::<Vec<_>>();
-        names.sort();
-        Ok(names)
+        let mut specs = root.triggers.values().cloned().collect::<Vec<_>>();
+        specs.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(specs)
     }
 
     pub fn register_trigger(
         &mut self,
         requested_path: &Path,
         name: &str,
+        command: Option<Vec<String>>,
     ) -> Result<(), std::io::Error> {
         let canonical = requested_path.canonicalize()?;
         self.ensure_root(&canonical)?;
@@ -172,7 +182,13 @@ impl ServerState {
             .roots
             .get_mut(&canonical)
             .expect("root must exist after ensure_root");
-        root.triggers.insert(name.to_string());
+        root.triggers.insert(
+            name.to_string(),
+            TriggerSpec {
+                name: name.to_string(),
+                command,
+            },
+        );
         persist_root_state(root)?;
         Ok(())
     }
@@ -229,7 +245,7 @@ impl ServerState {
                 scan_files(root)?,
                 Vec::new(),
                 HashMap::new(),
-                HashSet::new(),
+                HashMap::new(),
             )
         };
 
@@ -460,10 +476,42 @@ mod tests {
 
         let mut state = ServerState::new();
         state
-            .register_trigger(&base, "jj-background-monitor")
+            .register_trigger(
+                &base,
+                "jj-background-monitor",
+                Some(vec![
+                    "jj".to_string(),
+                    "debug".to_string(),
+                    "snapshot".to_string(),
+                ]),
+            )
             .expect("register trigger");
         let triggers = state.list_triggers(&base).expect("list triggers");
-        assert_eq!(triggers, vec!["jj-background-monitor".to_string()]);
+        assert_eq!(triggers.len(), 1);
+        assert_eq!(triggers[0].name, "jj-background-monitor");
+        assert_eq!(
+            triggers[0].command,
+            Some(vec![
+                "jj".to_string(),
+                "debug".to_string(),
+                "snapshot".to_string()
+            ])
+        );
+
+        // Registration is idempotent by trigger name and updates metadata.
+        state
+            .register_trigger(
+                &base,
+                "jj-background-monitor",
+                Some(vec!["jj".to_string(), "status".to_string()]),
+            )
+            .expect("re-register trigger");
+        let triggers = state.list_triggers(&base).expect("list triggers");
+        assert_eq!(triggers.len(), 1);
+        assert_eq!(
+            triggers[0].command,
+            Some(vec!["jj".to_string(), "status".to_string()])
+        );
 
         state
             .remove_trigger(&base, "jj-background-monitor")
@@ -501,6 +549,17 @@ mod tests {
         {
             let mut state = ServerState::new();
             let _ = state.query(&base, Some("c:0")).expect("initial query");
+            state
+                .register_trigger(
+                    &base,
+                    "jj-background-monitor",
+                    Some(vec![
+                        "jj".to_string(),
+                        "debug".to_string(),
+                        "snapshot".to_string(),
+                    ]),
+                )
+                .expect("register trigger");
             fs::write(base.join("a.txt"), "two\n").expect("modify file");
             state
                 .record_event(&base, &base.join("a.txt").to_string_lossy())
@@ -511,6 +570,9 @@ mod tests {
             let mut state = ServerState::new();
             let changed = state.query(&base, Some("c:1")).expect("query after reload");
             assert!(changed.files.contains(&"a.txt".to_string()));
+            let triggers = state.list_triggers(&base).expect("list triggers");
+            assert_eq!(triggers.len(), 1);
+            assert_eq!(triggers[0].name, "jj-background-monitor");
         }
 
         fs::remove_dir_all(base).expect("cleanup temp root");

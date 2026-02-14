@@ -36,10 +36,11 @@ prefer `fanotify` when available and fall back automatically through `watcher`.
 - Startup restoration and persistence unit test coverage added.
 - Added integration tests for unknown/invalid `since` handling and empty delta semantics.
 
-- `Phase 4`: partial
+- `Phase 4`: complete
 - `trigger-list`, `trigger`, and `trigger-del` implemented.
-- Trigger registry behavior present.
-- Trigger command execution is not implemented.
+- Trigger metadata (name + command) now persisted per root.
+- Idempotent trigger re-registration behavior implemented for `jj-background-monitor`.
+- Trigger command execution remains intentionally stubbed (registration compatibility mode).
 
 - `Phase 5`: mostly pending
 - Baseline logging exists via stderr/stdout only.

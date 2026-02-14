@@ -3,12 +3,28 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Version,
-    WatchProject { path: String },
-    Query { path: String, since: Option<String> },
-    TriggerList { path: String },
-    Trigger { path: String, name: String },
-    TriggerDel { path: String, name: String },
-    Unknown { name: String },
+    WatchProject {
+        path: String,
+    },
+    Query {
+        path: String,
+        since: Option<String>,
+    },
+    TriggerList {
+        path: String,
+    },
+    Trigger {
+        path: String,
+        name: String,
+        command: Option<Vec<String>>,
+    },
+    TriggerDel {
+        path: String,
+        name: String,
+    },
+    Unknown {
+        name: String,
+    },
     Invalid,
 }
 
@@ -60,17 +76,27 @@ pub fn parse_command(input: &Value) -> Command {
             let Some(path) = parts.get(1).and_then(Value::as_str) else {
                 return Command::Invalid;
             };
-            let Some(name) = parts
-                .get(2)
-                .and_then(Value::as_object)
-                .and_then(|obj| obj.get("name"))
-                .and_then(Value::as_str)
-            else {
+            let Some(spec) = parts.get(2).and_then(Value::as_object) else {
                 return Command::Invalid;
             };
+            let Some(name) = spec.get("name").and_then(Value::as_str) else {
+                return Command::Invalid;
+            };
+            let command = spec
+                .get("command")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|items| !items.is_empty());
             Command::Trigger {
                 path: path.to_owned(),
                 name: name.to_owned(),
+                command,
             }
         }
         "trigger-del" => {
@@ -168,7 +194,12 @@ mod tests {
             register,
             Command::Trigger {
                 path: "/tmp/repo".to_string(),
-                name: "jj-background-monitor".to_string()
+                name: "jj-background-monitor".to_string(),
+                command: Some(vec![
+                    "jj".to_string(),
+                    "debug".to_string(),
+                    "snapshot".to_string()
+                ])
             }
         );
 
