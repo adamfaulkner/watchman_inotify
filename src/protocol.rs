@@ -3,6 +3,7 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Version,
+    DebugStatus,
     WatchProject {
         path: String,
     },
@@ -41,6 +42,7 @@ pub fn parse_command(input: &Value) -> Command {
 
     match name {
         "version" => Command::Version,
+        "debug-status" => Command::DebugStatus,
         "watch-project" => {
             let Some(path) = parts.get(1).and_then(Value::as_str) else {
                 return Command::Invalid;
@@ -146,6 +148,12 @@ mod tests {
     fn parse_version() {
         let cmd = parse_command(&serde_json::json!(["version"]));
         assert_eq!(cmd, Command::Version);
+    }
+
+    #[test]
+    fn parse_debug_status() {
+        let cmd = parse_command(&serde_json::json!(["debug-status"]));
+        assert_eq!(cmd, Command::DebugStatus);
     }
 
     #[test]

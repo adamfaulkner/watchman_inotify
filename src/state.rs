@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::Component;
@@ -29,9 +30,22 @@ pub struct TriggerSpec {
     pub command: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootDebugStats {
+    pub root: String,
+    pub clock: u64,
+    pub known_files: usize,
+    pub changes: usize,
+    pub named_cursors: usize,
+    pub triggers: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct ServerState {
     roots: HashMap<PathBuf, RootState>,
+    max_changes: usize,
+    max_named_cursors: usize,
+    max_triggers: usize,
 }
 
 #[derive(Debug)]
@@ -41,6 +55,7 @@ struct RootState {
     known_files: HashSet<String>,
     changes: Vec<(u64, String)>,
     named_cursors: HashMap<String, u64>,
+    named_cursor_order: VecDeque<String>,
     triggers: HashMap<String, TriggerSpec>,
 }
 
@@ -51,6 +66,8 @@ struct PersistedRootState {
     known_files: HashSet<String>,
     changes: Vec<(u64, String)>,
     named_cursors: HashMap<String, u64>,
+    #[serde(default)]
+    named_cursor_order: VecDeque<String>,
     triggers: HashMap<String, TriggerSpec>,
 }
 
@@ -63,7 +80,41 @@ enum SinceSpec {
 
 impl ServerState {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_limits(
+            std::env::var("WATCHMAN_FANOTIFY_MAX_CHANGES")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(50_000),
+            std::env::var("WATCHMAN_FANOTIFY_MAX_NAMED_CURSORS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(4_096),
+            std::env::var("WATCHMAN_FANOTIFY_MAX_TRIGGERS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(1_024),
+        )
+    }
+
+    pub fn with_limits(max_changes: usize, max_named_cursors: usize, max_triggers: usize) -> Self {
+        let max_changes = std::env::var("WATCHMAN_FANOTIFY_MAX_CHANGES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(max_changes);
+        let max_named_cursors = std::env::var("WATCHMAN_FANOTIFY_MAX_NAMED_CURSORS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(max_named_cursors);
+        let max_triggers = std::env::var("WATCHMAN_FANOTIFY_MAX_TRIGGERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(max_triggers);
+        Self {
+            roots: HashMap::new(),
+            max_changes,
+            max_named_cursors,
+            max_triggers,
+        }
     }
 
     pub fn watch_project(
@@ -103,7 +154,8 @@ impl ServerState {
                 }
             }
             SinceSpec::Named(name) => {
-                let previous = root.named_cursors.insert(name, root.clock);
+                let previous = root.named_cursors.insert(name.clone(), root.clock);
+                touch_named_cursor(root, &name, self.max_named_cursors);
                 persist_root_state(root)?;
                 match previous {
                     None => (true, root.known_files.iter().cloned().collect()),
@@ -139,8 +191,8 @@ impl ServerState {
 
         root.clock = root.clock.saturating_add(1);
         root.changes.push((root.clock, relative.clone()));
-        if root.changes.len() > 50_000 {
-            let keep_from = root.changes.len() - 50_000;
+        if root.changes.len() > self.max_changes {
+            let keep_from = root.changes.len() - self.max_changes;
             root.changes.drain(0..keep_from);
         }
 
@@ -182,6 +234,9 @@ impl ServerState {
             .roots
             .get_mut(&canonical)
             .expect("root must exist after ensure_root");
+        if !root.triggers.contains_key(name) && root.triggers.len() >= self.max_triggers {
+            return Err(io::Error::other("trigger limit reached"));
+        }
         root.triggers.insert(
             name.to_string(),
             TriggerSpec {
@@ -191,6 +246,29 @@ impl ServerState {
         );
         persist_root_state(root)?;
         Ok(())
+    }
+
+    pub fn debug_stats(&mut self) -> Result<Vec<RootDebugStats>, std::io::Error> {
+        let mut roots = self.roots.keys().cloned().collect::<Vec<_>>();
+        roots.sort();
+
+        let mut out = Vec::with_capacity(roots.len());
+        for root_path in roots {
+            self.ensure_root(&root_path)?;
+            let root = self
+                .roots
+                .get(&root_path)
+                .expect("root exists after ensure_root");
+            out.push(RootDebugStats {
+                root: root_path.display().to_string(),
+                clock: root.clock,
+                known_files: root.known_files.len(),
+                changes: root.changes.len(),
+                named_cursors: root.named_cursors.len(),
+                triggers: root.triggers.len(),
+            });
+        }
+        Ok(out)
     }
 
     pub fn remove_trigger(
@@ -220,34 +298,37 @@ impl ServerState {
         }
 
         let loaded = load_persisted_state(&state_file)?;
-        let (clock, known_files, changes, named_cursors, triggers) = if let Some(data) = loaded {
-            // One-time startup reconciliation; query-time fallback is intentionally avoided.
-            let current = scan_files(root)?;
-            let mut reconciled_changes = data.changes;
-            let mut reconciled_clock = data.clock;
-            let delta = changed_entries(&data.known_files, &current);
-            if !delta.is_empty() {
-                reconciled_clock = reconciled_clock.saturating_add(1);
-                for path in delta {
-                    reconciled_changes.push((reconciled_clock, path));
+        let (clock, known_files, changes, named_cursors, named_cursor_order, triggers) =
+            if let Some(data) = loaded {
+                // One-time startup reconciliation; query-time fallback is intentionally avoided.
+                let current = scan_files(root)?;
+                let mut reconciled_changes = data.changes;
+                let mut reconciled_clock = data.clock;
+                let delta = changed_entries(&data.known_files, &current);
+                if !delta.is_empty() {
+                    reconciled_clock = reconciled_clock.saturating_add(1);
+                    for path in delta {
+                        reconciled_changes.push((reconciled_clock, path));
+                    }
                 }
-            }
-            (
-                reconciled_clock,
-                current,
-                reconciled_changes,
-                data.named_cursors,
-                data.triggers,
-            )
-        } else {
-            (
-                1,
-                scan_files(root)?,
-                Vec::new(),
-                HashMap::new(),
-                HashMap::new(),
-            )
-        };
+                (
+                    reconciled_clock,
+                    current,
+                    reconciled_changes,
+                    data.named_cursors,
+                    data.named_cursor_order,
+                    data.triggers,
+                )
+            } else {
+                (
+                    1,
+                    scan_files(root)?,
+                    Vec::new(),
+                    HashMap::new(),
+                    VecDeque::new(),
+                    HashMap::new(),
+                )
+            };
 
         let root_state = RootState {
             state_file,
@@ -255,6 +336,7 @@ impl ServerState {
             known_files,
             changes,
             named_cursors,
+            named_cursor_order,
             triggers,
         };
         persist_root_state(&root_state)?;
@@ -294,11 +376,23 @@ fn persist_root_state(root: &RootState) -> io::Result<()> {
         known_files: root.known_files.clone(),
         changes: root.changes.clone(),
         named_cursors: root.named_cursors.clone(),
+        named_cursor_order: root.named_cursor_order.clone(),
         triggers: root.triggers.clone(),
     };
     let serialized = serde_json::to_vec_pretty(&data)
         .map_err(|err| io::Error::other(format!("serialize state: {err}")))?;
     fs::write(&root.state_file, serialized)
+}
+
+fn touch_named_cursor(root: &mut RootState, cursor: &str, max_named_cursors: usize) {
+    root.named_cursor_order.retain(|name| name != cursor);
+    root.named_cursor_order.push_back(cursor.to_string());
+    while root.named_cursors.len() > max_named_cursors {
+        let Some(evicted) = root.named_cursor_order.pop_front() else {
+            break;
+        };
+        root.named_cursors.remove(&evicted);
+    }
 }
 
 fn parse_since_spec(since: Option<&str>) -> SinceSpec {
@@ -574,6 +668,73 @@ mod tests {
             assert_eq!(triggers.len(), 1);
             assert_eq!(triggers[0].name, "jj-background-monitor");
         }
+
+        fs::remove_dir_all(base).expect("cleanup temp root");
+    }
+
+    #[test]
+    fn bounds_change_history_and_named_cursors() {
+        let base = make_repo("state-bounds");
+        fs::write(base.join("a.txt"), "one\n").expect("write initial file");
+
+        let mut state = ServerState::with_limits(3, 2, 8);
+        state.watch_project(&base).expect("watch");
+
+        for idx in 0..10 {
+            let path = base.join(format!("f-{idx}.txt"));
+            fs::write(&path, format!("{idx}\n")).expect("write");
+            state
+                .record_event(&base, &path.to_string_lossy())
+                .expect("record");
+            let _ = state
+                .query(&base, Some(&format!("n:cursor-{idx}")))
+                .expect("query named cursor");
+        }
+
+        let stats = state.debug_stats().expect("debug stats");
+        let root = stats
+            .iter()
+            .find(|s| {
+                s.root
+                    == base
+                        .canonicalize()
+                        .expect("canonical")
+                        .display()
+                        .to_string()
+            })
+            .expect("root present");
+        assert!(
+            root.changes <= 3,
+            "changes bound exceeded: {}",
+            root.changes
+        );
+        assert!(
+            root.named_cursors <= 2,
+            "named cursor bound exceeded: {}",
+            root.named_cursors
+        );
+
+        fs::remove_dir_all(base).expect("cleanup temp root");
+    }
+
+    #[test]
+    fn enforces_trigger_limit() {
+        let base = make_repo("state-trigger-limit");
+        let mut state = ServerState::with_limits(128, 128, 1);
+        state.watch_project(&base).expect("watch");
+
+        state
+            .register_trigger(&base, "jj-background-monitor", None)
+            .expect("first trigger");
+        let err = state
+            .register_trigger(&base, "another-trigger", None)
+            .expect_err("expected trigger limit error");
+        assert!(err.to_string().contains("trigger limit"));
+
+        // Re-registering existing name remains idempotent under the limit.
+        state
+            .register_trigger(&base, "jj-background-monitor", Some(vec!["jj".to_string()]))
+            .expect("update existing trigger");
 
         fs::remove_dir_all(base).expect("cleanup temp root");
     }

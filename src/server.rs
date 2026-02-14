@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -18,6 +19,8 @@ use tokio::sync::Mutex;
 use crate::protocol;
 use crate::protocol::Command;
 use crate::state::ServerState;
+use crate::telemetry::Telemetry;
+use crate::telemetry::log_event;
 
 const WATCHER_BACKOFF_MIN: Duration = Duration::from_millis(200);
 const WATCHER_BACKOFF_MAX: Duration = Duration::from_secs(5);
@@ -33,13 +36,15 @@ pub async fn serve(sock_path: &Path) -> anyhow::Result<()> {
 
     let state = Arc::new(Mutex::new(ServerState::new()));
     let watchers: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+    let telemetry = Arc::new(Telemetry::default());
 
     loop {
         let (stream, _) = listener.accept().await.context("accept socket client")?;
         let state = Arc::clone(&state);
         let watchers = Arc::clone(&watchers);
+        let telemetry = Arc::clone(&telemetry);
         tokio::spawn(async move {
-            if let Err(err) = handle_client(stream, state, watchers).await {
+            if let Err(err) = handle_client(stream, state, watchers, telemetry).await {
                 eprintln!("client error: {err:#}");
             }
         });
@@ -57,6 +62,7 @@ async fn handle_client(
     stream: UnixStream,
     state: Arc<Mutex<ServerState>>,
     watchers: Arc<Mutex<HashSet<PathBuf>>>,
+    telemetry: Arc<Telemetry>,
 ) -> anyhow::Result<()> {
     let (mut reader, mut writer) = stream.into_split();
     let mut buf = BytesMut::with_capacity(8 * 1024);
@@ -91,7 +97,7 @@ async fn handle_client(
                 break;
             };
 
-            let response = dispatch_command(input, &state, &watchers).await;
+            let response = dispatch_command(input, &state, &watchers, &telemetry).await;
             write_response(&mut writer, mode, &response).await?;
         }
     }
@@ -199,6 +205,7 @@ async fn ensure_root_watcher(
     root: PathBuf,
     state: &Arc<Mutex<ServerState>>,
     watchers: &Arc<Mutex<HashSet<PathBuf>>>,
+    telemetry: &Arc<Telemetry>,
 ) {
     {
         let lock = watchers.lock().await;
@@ -214,10 +221,14 @@ async fn ensure_root_watcher(
     lock.insert(root.clone());
     drop(lock);
 
-    start_watcher_supervisor(root, Arc::clone(state));
+    start_watcher_supervisor(root, Arc::clone(state), Arc::clone(telemetry));
 }
 
-fn start_watcher_supervisor(root: PathBuf, state: Arc<Mutex<ServerState>>) {
+fn start_watcher_supervisor(
+    root: PathBuf,
+    state: Arc<Mutex<ServerState>>,
+    telemetry: Arc<Telemetry>,
+) {
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -235,46 +246,72 @@ fn start_watcher_supervisor(root: PathBuf, state: Arc<Mutex<ServerState>>) {
 
         let mut backoff = WATCHER_BACKOFF_MIN;
         loop {
-            let outcome = rt.block_on(run_watcher_session(&root, &state));
+            telemetry
+                .watcher_sessions_started
+                .fetch_add(1, Ordering::Relaxed);
+            let outcome = rt.block_on(run_watcher_session(&root, &state, &telemetry));
             match outcome {
                 Ok(()) => {
-                    eprintln!(
-                        "watcher session ended for {}; restarting in {:?}",
-                        root.display(),
-                        backoff
+                    log_event(
+                        "watcher_session_ended",
+                        &[
+                            ("root", root.display().to_string()),
+                            ("restart_backoff_ms", backoff.as_millis().to_string()),
+                        ],
                     );
                 }
                 Err(err) => {
-                    eprintln!(
-                        "watcher session failed for {}: {err}; restarting in {:?}",
-                        root.display(),
-                        backoff
+                    telemetry
+                        .watcher_sessions_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    log_event(
+                        "watcher_session_failed",
+                        &[
+                            ("root", root.display().to_string()),
+                            ("error", err.to_string()),
+                            ("restart_backoff_ms", backoff.as_millis().to_string()),
+                        ],
                     );
                 }
             }
 
+            telemetry
+                .watcher_restarts_total
+                .fetch_add(1, Ordering::Relaxed);
             std::thread::sleep(backoff);
             backoff = std::cmp::min(backoff.saturating_mul(2), WATCHER_BACKOFF_MAX);
         }
     });
 }
 
-async fn run_watcher_session(root: &Path, state: &Arc<Mutex<ServerState>>) -> anyhow::Result<()> {
+async fn run_watcher_session(
+    root: &Path,
+    state: &Arc<Mutex<ServerState>>,
+    telemetry: &Arc<Telemetry>,
+) -> anyhow::Result<()> {
     let root_text = root.to_string_lossy().to_string();
     let mut watch = wtr_watcher::Watch::try_new(&root_text)
         .map_err(|err| anyhow::anyhow!("open watcher failed: {err}"))?;
 
-    eprintln!(
-        "watcher session started for {} (linux-backend policy: fanotify-first fallback)",
-        root.display()
+    log_event(
+        "watcher_session_started",
+        &[
+            ("root", root.display().to_string()),
+            (
+                "backend_policy",
+                "fanotify-first fallback (selected by watcher)".to_string(),
+            ),
+        ],
     );
 
     while let Some(ev) = watch.next().await {
         if matches!(ev.path_type, wtr_watcher::PathType::Watcher) {
-            eprintln!(
-                "watcher internal event {}: {}",
-                root.display(),
-                ev.path_name
+            log_event(
+                "watcher_internal_event",
+                &[
+                    ("root", root.display().to_string()),
+                    ("message", ev.path_name),
+                ],
             );
             continue;
         }
@@ -284,6 +321,9 @@ async fn run_watcher_session(root: &Path, state: &Arc<Mutex<ServerState>>) -> an
         if let Some(assoc) = ev.associated_path_name.as_deref() {
             let _ = guard.record_event(root, assoc);
         }
+        telemetry
+            .events_ingested_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     Ok(())
@@ -293,10 +333,13 @@ async fn dispatch_command(
     input: serde_json::Value,
     state: &Arc<Mutex<ServerState>>,
     watchers: &Arc<Mutex<HashSet<PathBuf>>>,
+    telemetry: &Arc<Telemetry>,
 ) -> serde_json::Value {
-    match protocol::parse_command(&input) {
+    telemetry.commands_total.fetch_add(1, Ordering::Relaxed);
+    let response = match protocol::parse_command(&input) {
         Command::Version => protocol::ok_with(serde_json::json!({
             "capabilities": {
+                "cmd-debug-status": true,
                 "cmd-query": true,
                 "cmd-trigger": true,
                 "cmd-trigger-del": true,
@@ -305,6 +348,39 @@ async fn dispatch_command(
                 "cmd-version": true,
             }
         })),
+        Command::DebugStatus => {
+            let mut lock = state.lock().await;
+            let roots = match lock.debug_stats() {
+                Ok(roots) => roots
+                    .into_iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "root": r.root,
+                            "clock": r.clock,
+                            "known_files": r.known_files,
+                            "changes": r.changes,
+                            "named_cursors": r.named_cursors,
+                            "triggers": r.triggers,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+                Err(err) => {
+                    return protocol::error(&format!("debug-status failed: {err}"));
+                }
+            };
+            let snap = telemetry.snapshot();
+            protocol::ok_with(serde_json::json!({
+                "metrics": {
+                    "commands_total": snap.commands_total,
+                    "command_errors_total": snap.command_errors_total,
+                    "watcher_sessions_started": snap.watcher_sessions_started,
+                    "watcher_sessions_failed": snap.watcher_sessions_failed,
+                    "watcher_restarts_total": snap.watcher_restarts_total,
+                    "events_ingested_total": snap.events_ingested_total
+                },
+                "roots": roots,
+            }))
+        }
         Command::WatchProject { path } => {
             let watch_result = {
                 let mut lock = state.lock().await;
@@ -313,7 +389,7 @@ async fn dispatch_command(
 
             match watch_result {
                 Ok(result) => {
-                    ensure_root_watcher(result.watch.clone(), state, watchers).await;
+                    ensure_root_watcher(result.watch.clone(), state, watchers, telemetry).await;
                     protocol::ok_with(serde_json::json!({
                         "watch": result.watch.display().to_string(),
                         "relative_path": result.relative_path,
@@ -368,7 +444,14 @@ async fn dispatch_command(
         }
         Command::Unknown { name } => protocol::error(&format!("unknown command: {name}")),
         Command::Invalid => protocol::error("invalid command payload"),
+    };
+
+    if response.get("error").is_some() {
+        telemetry
+            .command_errors_total
+            .fetch_add(1, Ordering::Relaxed);
     }
+    response
 }
 
 #[cfg(test)]
@@ -523,6 +606,20 @@ mod tests {
                 .and_then(serde_json::Value::as_bool),
             Some(true)
         );
+
+        writer_half
+            .write_all(b"[\"debug-status\"]\n")
+            .await
+            .expect("write debug-status command");
+        let mut debug_line = String::new();
+        reader
+            .read_line(&mut debug_line)
+            .await
+            .expect("read debug-status response");
+        let debug_json: serde_json::Value =
+            serde_json::from_str(&debug_line).expect("valid json response");
+        assert!(debug_json.get("metrics").is_some());
+        assert!(debug_json.get("roots").is_some());
 
         let _ = std::fs::remove_dir_all(repo);
         let _ = std::fs::remove_file(sock);

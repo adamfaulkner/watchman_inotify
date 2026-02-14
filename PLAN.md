@@ -42,10 +42,11 @@ prefer `fanotify` when available and fall back automatically through `watcher`.
 - Idempotent trigger re-registration behavior implemented for `jj-background-monitor`.
 - Trigger command execution remains intentionally stubbed (registration compatibility mode).
 
-- `Phase 5`: mostly pending
-- Baseline logging exists via stderr/stdout only.
-- No structured observability/metrics interface yet.
-- No dedicated stress harness with thresholds yet.
+- `Phase 5`: complete
+- Added structured JSON diagnostics for watcher lifecycle and internal watcher events.
+- Added `debug-status` command exposing command/watcher/event counters and per-root state stats.
+- Added explicit bounded memory policies for change history, named cursors, and trigger count.
+- Added stress harness with latency and bounded-memory gates (`tests/stress.rs`).
 
 - `Phase 6`: partial
 - Benchmark harness exists with baseline vs candidate run and summary deltas.
@@ -347,6 +348,6 @@ Exit criteria:
 
 1. Add targeted `jj` e2e assertions for sequential mutate/rename/delete and clock progression.
 2. Add malformed-input protocol fixtures and stricter type/optionality checks.
-3. Add explicit active-backend diagnostics (fanotify vs fallback) per watched root.
-4. Add stress gates for memory growth, latency, and duplicate/late event handling.
+3. Add explicit active-backend diagnostics (fanotify vs fallback) from runtime backend selection rather than policy-only diagnostics.
+4. Expand stress gates with duplicate/late event correctness checks under watcher-driven e2e load.
 5. Expand benchmark matrix to small/medium/large/churn workloads with repeated runs and p50/p95 summaries.
