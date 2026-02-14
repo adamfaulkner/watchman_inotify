@@ -738,4 +738,33 @@ mod tests {
 
         fs::remove_dir_all(base).expect("cleanup temp root");
     }
+
+    #[test]
+    fn reload_reconciles_offline_changes_without_fresh_instance() {
+        let base = make_repo("state-offline-gap");
+        fs::create_dir_all(base.join(".jj")).expect("create .jj");
+        fs::write(base.join("a.txt"), "one\n").expect("write a");
+
+        let prior_clock = {
+            let mut state = ServerState::new();
+            let first = state.query(&base, Some("c:0")).expect("initial query");
+            first.clock
+        };
+
+        fs::remove_file(base.join("a.txt")).expect("remove a");
+        fs::write(base.join("b.txt"), "two\n").expect("write b");
+
+        let mut state = ServerState::new();
+        let next = state
+            .query(&base, Some(&prior_clock))
+            .expect("query after offline changes");
+        assert!(
+            !next.is_fresh_instance,
+            "expected incremental reconciliation"
+        );
+        assert!(next.files.iter().any(|f| f == "a.txt"));
+        assert!(next.files.iter().any(|f| f == "b.txt"));
+
+        fs::remove_dir_all(base).expect("cleanup");
+    }
 }

@@ -14,11 +14,12 @@ prefer `fanotify` when available and fall back automatically through `watcher`.
 - Added captured upstream Watchman traffic fixtures, including error cases.
 - Added repeatable fixture-capture script and fixture contract tests.
 
-- `Phase 1`: mostly complete
+- `Phase 1`: complete
 - Daemon/socket lifecycle implemented.
 - Command router implemented.
 - `version` and `watch-project` implemented.
 - JSON + BSER request/response handling implemented.
+- Added `-j` client mode with auto-spawn daemon semantics and reconnect behavior.
 
 - `Phase 2`: complete
 - `watcher-rs` integrated and per-root watcher startup implemented.
@@ -47,6 +48,7 @@ prefer `fanotify` when available and fall back automatically through `watcher`.
 - Added `debug-status` command exposing command/watcher/event counters and per-root state stats.
 - Added explicit bounded memory policies for change history, named cursors, and trigger count.
 - Added stress harness with latency and bounded-memory gates (`tests/stress.rs`).
+- Added backend selection reporting in `debug-status` via runtime fanotify/inotify probe.
 
 - `Phase 6`: partial
 - Benchmark harness exists with baseline vs candidate run and summary deltas.
@@ -57,27 +59,16 @@ prefer `fanotify` when available and fall back automatically through `watcher`.
 
 To use this reliably with `jj` in day-to-day workflows, these are the key gaps:
 
-1. Restart/event-gap semantics hardening
-- Define and test behavior when changes occur while daemon is down.
-- Add explicit policy for history truncation/cursor expiry behavior.
-
-2. End-to-end `jj` behavior coverage beyond current smoke path
-- Add strict checks for `jj debug watchman query-clock`.
-- Add strict checks that `query-changed-files` returns expected tracked deltas
-  across multiple sequential mutations and renames.
-
-3. Protocol parity hardening
-- Lock request/response fixtures captured from upstream Watchman for all
-  commands `jj` uses, including error paths.
+1. Protocol parity hardening
+- Expand malformed-input and edge-case fixtures for parser/error strictness.
 - Validate field-level compatibility (types and optionality), not just key presence.
-- Expand fixtures for malformed input and additional `query` variants.
 
-4. Watcher robustness
-- Add watcher thread crash detection and restart backoff.
-- Add explicit diagnostics for active backend selection (fanotify/fallback).
+2. Large-history semantics documentation
+- Document and test expected behavior when history/cursor bounds evict old state.
+- Make fallback semantics explicit for very old clocks/cursors.
 
-5. Operational safety/performance confidence
-- Add stress tests and memory bounds checks.
+3. Operational safety/performance confidence
+- Expand stress coverage with duplicate/late event correctness checks under watcher-driven e2e load.
 - Expand benchmarks to repeated runs and workload sizes (small/medium/large/churn)
   with p50/p95 summaries.
 
@@ -346,8 +337,7 @@ Exit criteria:
 
 ## Immediate next implementation steps
 
-1. Add targeted `jj` e2e assertions for sequential mutate/rename/delete and clock progression.
-2. Add malformed-input protocol fixtures and stricter type/optionality checks.
-3. Add explicit active-backend diagnostics (fanotify vs fallback) from runtime backend selection rather than policy-only diagnostics.
-4. Expand stress gates with duplicate/late event correctness checks under watcher-driven e2e load.
-5. Expand benchmark matrix to small/medium/large/churn workloads with repeated runs and p50/p95 summaries.
+1. Expand malformed-input protocol fixtures and stricter type/optionality checks.
+2. Document bounded-history semantics for old clocks/cursors and add explicit tests.
+3. Expand stress gates with duplicate/late event correctness checks under watcher-driven e2e load.
+4. Expand benchmark matrix to small/medium/large/churn workloads with repeated runs and p50/p95 summaries.

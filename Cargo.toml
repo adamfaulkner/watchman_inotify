@@ -14,3 +14,4 @@ serde_json = "1.0.140"
 tokio = { version = "1.44.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time", "io-util"] }
 wtr-watcher = { path = "../watcher", default-features = false, features = ["serde"] }
 tokio-util = { version = "0.7.13", features = ["codec"] }
+libc = "0.2.171"

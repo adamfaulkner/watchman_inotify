@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -36,15 +37,17 @@ pub async fn serve(sock_path: &Path) -> anyhow::Result<()> {
 
     let state = Arc::new(Mutex::new(ServerState::new()));
     let watchers: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+    let backends: Arc<Mutex<HashMap<PathBuf, String>>> = Arc::new(Mutex::new(HashMap::new()));
     let telemetry = Arc::new(Telemetry::default());
 
     loop {
         let (stream, _) = listener.accept().await.context("accept socket client")?;
         let state = Arc::clone(&state);
         let watchers = Arc::clone(&watchers);
+        let backends = Arc::clone(&backends);
         let telemetry = Arc::clone(&telemetry);
         tokio::spawn(async move {
-            if let Err(err) = handle_client(stream, state, watchers, telemetry).await {
+            if let Err(err) = handle_client(stream, state, watchers, backends, telemetry).await {
                 eprintln!("client error: {err:#}");
             }
         });
@@ -62,6 +65,7 @@ async fn handle_client(
     stream: UnixStream,
     state: Arc<Mutex<ServerState>>,
     watchers: Arc<Mutex<HashSet<PathBuf>>>,
+    backends: Arc<Mutex<HashMap<PathBuf, String>>>,
     telemetry: Arc<Telemetry>,
 ) -> anyhow::Result<()> {
     let (mut reader, mut writer) = stream.into_split();
@@ -97,7 +101,7 @@ async fn handle_client(
                 break;
             };
 
-            let response = dispatch_command(input, &state, &watchers, &telemetry).await;
+            let response = dispatch_command(input, &state, &watchers, &backends, &telemetry).await;
             write_response(&mut writer, mode, &response).await?;
         }
     }
@@ -205,6 +209,7 @@ async fn ensure_root_watcher(
     root: PathBuf,
     state: &Arc<Mutex<ServerState>>,
     watchers: &Arc<Mutex<HashSet<PathBuf>>>,
+    backends: &Arc<Mutex<HashMap<PathBuf, String>>>,
     telemetry: &Arc<Telemetry>,
 ) {
     {
@@ -221,12 +226,18 @@ async fn ensure_root_watcher(
     lock.insert(root.clone());
     drop(lock);
 
-    start_watcher_supervisor(root, Arc::clone(state), Arc::clone(telemetry));
+    start_watcher_supervisor(
+        root,
+        Arc::clone(state),
+        Arc::clone(backends),
+        Arc::clone(telemetry),
+    );
 }
 
 fn start_watcher_supervisor(
     root: PathBuf,
     state: Arc<Mutex<ServerState>>,
+    backends: Arc<Mutex<HashMap<PathBuf, String>>>,
     telemetry: Arc<Telemetry>,
 ) {
     std::thread::spawn(move || {
@@ -249,7 +260,7 @@ fn start_watcher_supervisor(
             telemetry
                 .watcher_sessions_started
                 .fetch_add(1, Ordering::Relaxed);
-            let outcome = rt.block_on(run_watcher_session(&root, &state, &telemetry));
+            let outcome = rt.block_on(run_watcher_session(&root, &state, &backends, &telemetry));
             match outcome {
                 Ok(()) => {
                     log_event(
@@ -287,8 +298,15 @@ fn start_watcher_supervisor(
 async fn run_watcher_session(
     root: &Path,
     state: &Arc<Mutex<ServerState>>,
+    backends: &Arc<Mutex<HashMap<PathBuf, String>>>,
     telemetry: &Arc<Telemetry>,
 ) -> anyhow::Result<()> {
+    let selected_backend = detect_backend_for_root(root);
+    {
+        let mut lock = backends.lock().await;
+        lock.insert(root.to_path_buf(), selected_backend.clone());
+    }
+
     let root_text = root.to_string_lossy().to_string();
     let mut watch = wtr_watcher::Watch::try_new(&root_text)
         .map_err(|err| anyhow::anyhow!("open watcher failed: {err}"))?;
@@ -297,10 +315,7 @@ async fn run_watcher_session(
         "watcher_session_started",
         &[
             ("root", root.display().to_string()),
-            (
-                "backend_policy",
-                "fanotify-first fallback (selected by watcher)".to_string(),
-            ),
+            ("selected_backend", selected_backend.clone()),
         ],
     );
 
@@ -329,10 +344,60 @@ async fn run_watcher_session(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn detect_backend_for_root(root: &Path) -> String {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root_c = match CString::new(root.as_os_str().as_bytes()) {
+        Ok(v) => v,
+        Err(_) => return "inotify-fallback".to_string(),
+    };
+
+    // Mirror watcher's fanotify-first behavior with a direct syscall probe.
+    let fanotify_fd = unsafe {
+        libc::fanotify_init(
+            libc::FAN_CLOEXEC | libc::FAN_NONBLOCK | libc::FAN_CLASS_NOTIF,
+            (libc::O_RDONLY | libc::O_CLOEXEC) as u32,
+        )
+    };
+    if fanotify_fd < 0 {
+        return "inotify-fallback".to_string();
+    }
+
+    let mark_ok = unsafe {
+        libc::fanotify_mark(
+            fanotify_fd,
+            libc::FAN_MARK_ADD | libc::FAN_MARK_ONLYDIR,
+            libc::FAN_CREATE
+                | libc::FAN_MODIFY
+                | libc::FAN_DELETE
+                | libc::FAN_MOVED_FROM
+                | libc::FAN_MOVED_TO,
+            libc::AT_FDCWD,
+            root_c.as_ptr(),
+        )
+    };
+    unsafe {
+        libc::close(fanotify_fd);
+    }
+    if mark_ok == 0 {
+        "fanotify".to_string()
+    } else {
+        "inotify-fallback".to_string()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_backend_for_root(_root: &Path) -> String {
+    "non-linux-fallback".to_string()
+}
+
 async fn dispatch_command(
     input: serde_json::Value,
     state: &Arc<Mutex<ServerState>>,
     watchers: &Arc<Mutex<HashSet<PathBuf>>>,
+    backends: &Arc<Mutex<HashMap<PathBuf, String>>>,
     telemetry: &Arc<Telemetry>,
 ) -> serde_json::Value {
     telemetry.commands_total.fetch_add(1, Ordering::Relaxed);
@@ -350,12 +415,24 @@ async fn dispatch_command(
         })),
         Command::DebugStatus => {
             let mut lock = state.lock().await;
+            let backend_by_root = backends.lock().await.clone();
             let roots = match lock.debug_stats() {
                 Ok(roots) => roots
                     .into_iter()
                     .map(|r| {
+                        let backend = backend_by_root
+                            .iter()
+                            .find_map(|(path, name)| {
+                                if path.display().to_string() == r.root {
+                                    Some(name.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_else(|| "unknown".to_string());
                         serde_json::json!({
                             "root": r.root,
+                            "backend": backend,
                             "clock": r.clock,
                             "known_files": r.known_files,
                             "changes": r.changes,
@@ -389,7 +466,8 @@ async fn dispatch_command(
 
             match watch_result {
                 Ok(result) => {
-                    ensure_root_watcher(result.watch.clone(), state, watchers, telemetry).await;
+                    ensure_root_watcher(result.watch.clone(), state, watchers, backends, telemetry)
+                        .await;
                     protocol::ok_with(serde_json::json!({
                         "watch": result.watch.display().to_string(),
                         "relative_path": result.relative_path,
