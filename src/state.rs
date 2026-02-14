@@ -2,9 +2,13 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+
+use serde::Deserialize;
+use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchProjectResult {
@@ -24,8 +28,19 @@ pub struct ServerState {
     roots: HashMap<PathBuf, RootState>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct RootState {
+    state_file: PathBuf,
+    clock: u64,
+    known_files: HashSet<String>,
+    changes: Vec<(u64, String)>,
+    named_cursors: HashMap<String, u64>,
+    triggers: HashSet<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedRootState {
+    version: u32,
     clock: u64,
     known_files: HashSet<String>,
     changes: Vec<(u64, String)>,
@@ -69,21 +84,6 @@ impl ServerState {
             .get_mut(&canonical)
             .expect("root must exist after ensure_root");
 
-        // Reconcile on-disk state in case watcher events were delayed/missed.
-        let current_files = scan_files(&canonical)?;
-        let changed = changed_entries(&root.known_files, &current_files);
-        if !changed.is_empty() {
-            root.clock = root.clock.saturating_add(1);
-            for path in changed {
-                root.changes.push((root.clock, path));
-            }
-            if root.changes.len() > 50_000 {
-                let keep_from = root.changes.len() - 50_000;
-                root.changes.drain(0..keep_from);
-            }
-            root.known_files = current_files;
-        }
-
         let since_spec = parse_since_spec(since);
         let (is_fresh_instance, files) = match since_spec {
             SinceSpec::None | SinceSpec::Unknown => {
@@ -98,6 +98,7 @@ impl ServerState {
             }
             SinceSpec::Named(name) => {
                 let previous = root.named_cursors.insert(name, root.clock);
+                persist_root_state(root)?;
                 match previous {
                     None => (true, root.known_files.iter().cloned().collect()),
                     Some(clock) => (false, changed_since(root, clock)),
@@ -144,6 +145,7 @@ impl ServerState {
             root.known_files.remove(&relative);
         }
 
+        persist_root_state(root)?;
         Ok(())
     }
 
@@ -171,6 +173,7 @@ impl ServerState {
             .get_mut(&canonical)
             .expect("root must exist after ensure_root");
         root.triggers.insert(name.to_string());
+        persist_root_state(root)?;
         Ok(())
     }
 
@@ -186,6 +189,7 @@ impl ServerState {
             .get_mut(&canonical)
             .expect("root must exist after ensure_root");
         root.triggers.remove(name);
+        persist_root_state(root)?;
         Ok(())
     }
 
@@ -193,17 +197,92 @@ impl ServerState {
         if self.roots.contains_key(root) {
             return Ok(());
         }
-        let known_files = scan_files(root)?;
-        self.roots.insert(
-            root.to_path_buf(),
-            RootState {
-                clock: 1,
-                known_files,
-                ..RootState::default()
-            },
-        );
+
+        let state_file = root_state_file(root);
+        if let Some(parent) = state_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let loaded = load_persisted_state(&state_file)?;
+        let (clock, known_files, changes, named_cursors, triggers) = if let Some(data) = loaded {
+            // One-time startup reconciliation; query-time fallback is intentionally avoided.
+            let current = scan_files(root)?;
+            let mut reconciled_changes = data.changes;
+            let mut reconciled_clock = data.clock;
+            let delta = changed_entries(&data.known_files, &current);
+            if !delta.is_empty() {
+                reconciled_clock = reconciled_clock.saturating_add(1);
+                for path in delta {
+                    reconciled_changes.push((reconciled_clock, path));
+                }
+            }
+            (
+                reconciled_clock,
+                current,
+                reconciled_changes,
+                data.named_cursors,
+                data.triggers,
+            )
+        } else {
+            (
+                1,
+                scan_files(root)?,
+                Vec::new(),
+                HashMap::new(),
+                HashSet::new(),
+            )
+        };
+
+        let root_state = RootState {
+            state_file,
+            clock,
+            known_files,
+            changes,
+            named_cursors,
+            triggers,
+        };
+        persist_root_state(&root_state)?;
+        self.roots.insert(root.to_path_buf(), root_state);
         Ok(())
     }
+}
+
+fn root_state_file(root: &Path) -> PathBuf {
+    let jj = root.join(".jj");
+    if jj.exists() {
+        return jj.join("watchman-fanotify-state.json");
+    }
+
+    let git = root.join(".git");
+    if git.exists() {
+        return git.join("watchman-fanotify-state.json");
+    }
+
+    root.join(".watchman-fanotify-state.json")
+}
+
+fn load_persisted_state(path: &Path) -> io::Result<Option<PersistedRootState>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(path)?;
+    let data: PersistedRootState = serde_json::from_slice(&bytes)
+        .map_err(|err| io::Error::other(format!("parse state: {err}")))?;
+    Ok(Some(data))
+}
+
+fn persist_root_state(root: &RootState) -> io::Result<()> {
+    let data = PersistedRootState {
+        version: 1,
+        clock: root.clock,
+        known_files: root.known_files.clone(),
+        changes: root.changes.clone(),
+        named_cursors: root.named_cursors.clone(),
+        triggers: root.triggers.clone(),
+    };
+    let serialized = serde_json::to_vec_pretty(&data)
+        .map_err(|err| io::Error::other(format!("serialize state: {err}")))?;
+    fs::write(&root.state_file, serialized)
 }
 
 fn parse_since_spec(since: Option<&str>) -> SinceSpec {
@@ -280,7 +359,6 @@ fn normalize_event_path(root: &Path, event_path: &str) -> Option<String> {
         input.to_path_buf()
     };
 
-    // Remove leading ./ style components.
     relative = relative
         .components()
         .filter(|c| *c != Component::CurDir)
@@ -410,6 +488,30 @@ mod tests {
 
         let response = state.query(&base, Some("c:0")).expect("query");
         assert!(!response.files.iter().any(|p| p.starts_with(".git")));
+
+        fs::remove_dir_all(base).expect("cleanup temp root");
+    }
+
+    #[test]
+    fn persists_state_across_reloads() {
+        let base = make_repo("state-persist");
+        fs::create_dir_all(base.join(".jj")).expect("create .jj dir");
+        fs::write(base.join("a.txt"), "one\n").expect("write initial file");
+
+        {
+            let mut state = ServerState::new();
+            let _ = state.query(&base, Some("c:0")).expect("initial query");
+            fs::write(base.join("a.txt"), "two\n").expect("modify file");
+            state
+                .record_event(&base, &base.join("a.txt").to_string_lossy())
+                .expect("record event");
+        }
+
+        {
+            let mut state = ServerState::new();
+            let changed = state.query(&base, Some("c:1")).expect("query after reload");
+            assert!(changed.files.contains(&"a.txt".to_string()));
+        }
 
         fs::remove_dir_all(base).expect("cleanup temp root");
     }

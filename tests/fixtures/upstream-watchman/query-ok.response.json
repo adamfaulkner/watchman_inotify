@@ -1,0 +1,14 @@
+{
+    "is_fresh_instance": true,
+    "files": [
+        ".watchmanconfig",
+        "a.txt"
+    ],
+    "version": "20260104.093129.0",
+    "clock": "c:1771030937:164428:1:4",
+    "debug": {
+        "cookie_files": [
+            "/tmp/tmp.LrBXePhrC4/repo/.watchman-cookie-fedora-164428-0"
+        ]
+    }
+}

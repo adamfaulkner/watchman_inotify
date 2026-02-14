@@ -1,0 +1,5 @@
+{
+    "version": "20260104.093129.0",
+    "watcher": "inotify",
+    "watch": "/tmp/tmp.LrBXePhrC4/repo"
+}

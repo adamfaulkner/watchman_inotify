@@ -1,0 +1,4 @@
+{
+    "version": "20260104.093129.0",
+    "error": "watchman::CommandValidationError: failed to validate command: unknown command definitely-not-a-command"
+}

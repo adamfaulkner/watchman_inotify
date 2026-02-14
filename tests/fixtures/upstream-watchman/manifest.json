@@ -1,0 +1,10 @@
+{
+  "fixtures": [
+    {"name": "version-ok", "kind": "ok", "required_keys": ["version"]},
+    {"name": "watch-project-ok", "kind": "ok", "required_keys": ["version", "watch"]},
+    {"name": "query-ok", "kind": "ok", "required_keys": ["version", "clock", "files"]},
+    {"name": "query-unwatched-error", "kind": "error", "required_keys": ["version", "error"]},
+    {"name": "trigger-del-unwatched-error", "kind": "error", "required_keys": ["version", "error"]},
+    {"name": "unknown-command-error", "kind": "error", "required_keys": ["version", "error"]}
+  ]
+}

@@ -6,6 +6,77 @@ Build a Watchman-compatible daemon that works with `jj`'s existing watchman
 integration while using `watcher` as the event source. On Linux, this should
 prefer `fanotify` when available and fall back automatically through `watcher`.
 
+## Current Progress (2026-02-14)
+
+- `Phase 0`: complete
+- Confirmed `watchman_client` uses BSER on socket path.
+- Added protocol fixtures for implemented command surface.
+- Added captured upstream Watchman traffic fixtures, including error cases.
+- Added repeatable fixture-capture script and fixture contract tests.
+
+- `Phase 1`: mostly complete
+- Daemon/socket lifecycle implemented.
+- Command router implemented.
+- `version` and `watch-project` implemented.
+- JSON + BSER request/response handling implemented.
+
+- `Phase 2`: partial
+- `watcher-rs` integrated and per-root watcher startup implemented.
+- Event path normalization and `.git`/`.jj` filtering implemented.
+- Event-driven state updates implemented.
+- Watcher supervision/restart strategy not yet implemented.
+
+- `Phase 3`: partial
+- `query` with `since` support implemented.
+- Fresh-instance and unknown-clock behavior implemented.
+- Deterministic sorting implemented.
+- Query-time filesystem reconciliation fallback removed.
+- Durable per-root state persistence implemented (clock/files/changes/cursors/triggers).
+- Startup restoration and persistence unit test coverage added.
+
+- `Phase 4`: partial
+- `trigger-list`, `trigger`, and `trigger-del` implemented.
+- Trigger registry behavior present.
+- Trigger command execution is not implemented.
+
+- `Phase 5`: mostly pending
+- Baseline logging exists via stderr/stdout only.
+- No structured observability/metrics interface yet.
+- No dedicated stress harness with thresholds yet.
+
+- `Phase 6`: partial
+- Benchmark harness exists with baseline vs candidate run and summary deltas.
+- Single-scenario/single-run only currently.
+- No p50/p95, no multi-scenario matrix, no false-positive/false-negative analysis yet.
+
+## Gaps to JJ Success
+
+To use this reliably with `jj` in day-to-day workflows, these are the key gaps:
+
+1. Restart/event-gap semantics hardening
+- Define and test behavior when changes occur while daemon is down.
+- Add explicit policy for history truncation/cursor expiry behavior.
+
+2. End-to-end `jj` behavior coverage beyond current smoke path
+- Add strict checks for `jj debug watchman query-clock`.
+- Add strict checks that `query-changed-files` returns expected tracked deltas
+  across multiple sequential mutations and renames.
+
+3. Protocol parity hardening
+- Lock request/response fixtures captured from upstream Watchman for all
+  commands `jj` uses, including error paths.
+- Validate field-level compatibility (types and optionality), not just key presence.
+- Expand fixtures for malformed input and additional `query` variants.
+
+4. Watcher robustness
+- Add watcher thread crash detection and restart backoff.
+- Add explicit diagnostics for active backend selection (fanotify/fallback).
+
+5. Operational safety/performance confidence
+- Add stress tests and memory bounds checks.
+- Expand benchmarks to repeated runs and workload sizes (small/medium/large/churn)
+  with p50/p95 summaries.
+
 ## Evidence from local repos
 
 - `jj` uses the `watchman_client` crate through these operations:
@@ -271,9 +342,8 @@ Exit criteria:
 
 ## Immediate next implementation steps
 
-1. Add protocol fixtures and a command matrix document in `docs/`.
-2. Build unit-test harness and fixture-replay test harness first.
-3. Implement daemon/socket + `version` + `watch-project`.
-4. Add `watcher-rs` bridge and event-to-clock pipeline.
-5. Implement `query` and validate with automated `jj debug watchman *` tests.
-6. Add benchmark harness and first baseline report against upstream `watchman`.
+1. Add targeted `jj` e2e assertions for sequential mutate/rename/delete and clock progression.
+2. Add malformed-input protocol fixtures and stricter type/optionality checks.
+3. Implement watcher crash detection/restart backoff and backend-selection diagnostics.
+4. Add stress gates for memory growth, latency, and duplicate/late event handling.
+5. Expand benchmark matrix to small/medium/large/churn workloads with repeated runs and p50/p95 summaries.
