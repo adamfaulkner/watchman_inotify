@@ -486,7 +486,7 @@ fn should_exclude(relative: &Path) -> bool {
         return false;
     };
     let first = first.as_os_str().to_string_lossy();
-    first == ".git" || first == ".jj"
+    first == ".git" || first == ".jj" || first == ".watchman-fanotify-state.json"
 }
 
 #[cfg(test)]
@@ -764,6 +764,27 @@ mod tests {
         );
         assert!(next.files.iter().any(|f| f == "a.txt"));
         assert!(next.files.iter().any(|f| f == "b.txt"));
+
+        fs::remove_dir_all(base).expect("cleanup");
+    }
+
+    #[test]
+    fn excludes_internal_state_file_after_reload_scan() {
+        let base = make_repo("state-internal-file-filter");
+        fs::write(base.join("a.txt"), "one\n").expect("write a");
+
+        {
+            let mut state = ServerState::new();
+            let _ = state.query(&base, Some("c:0")).expect("initial query");
+        }
+
+        let mut state = ServerState::new();
+        let q = state.query(&base, Some("c:0")).expect("query after reload");
+        assert!(
+            !q.files.iter().any(|f| f == ".watchman-fanotify-state.json"),
+            "internal state file leaked into query files: {:?}",
+            q.files
+        );
 
         fs::remove_dir_all(base).expect("cleanup");
     }

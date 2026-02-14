@@ -38,6 +38,11 @@ json_int() {
   fi
 }
 
+count_expected_items() {
+  local repo="$1"
+  find "$repo" -type f ! -name '.watchman-fanotify-state.json' | wc -l | tr -d ' '
+}
+
 baseline_query_names() {
   local sock="$1"
   local statedir="$2"
@@ -61,7 +66,15 @@ repo = sys.argv[2]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(sock_path)
 s.sendall((json.dumps(["query", repo, {"fields": ["name"]}]) + "\n").encode())
-resp = s.recv(1024 * 1024).decode().strip()
+chunks = []
+while True:
+    data = s.recv(64 * 1024)
+    if not data:
+        break
+    chunks.append(data)
+    if b"\n" in data:
+        break
+resp = b"".join(chunks).decode().strip()
 print(resp)
 s.close()
 PY
@@ -106,7 +119,7 @@ PY
   baseline_query_names "$sock" "$statedir" "$repo" >"$RUN_DIR/watchman.query"
 
   local expected_count
-  expected_count="$(find "$repo" -type f | wc -l | tr -d ' ')"
+  expected_count="$(count_expected_items "$repo")"
   local reported_count
   reported_count="$(python3 - <<'PY' "$RUN_DIR/watchman.query"
 import json
@@ -196,7 +209,7 @@ PY
   candidate_query_names "$sock" "$repo" >"$RUN_DIR/candidate.query"
 
   local expected_count
-  expected_count="$(find "$repo" -type f | wc -l | tr -d ' ')"
+  expected_count="$(count_expected_items "$repo")"
   local reported_count
   reported_count="$(python3 - <<'PY' "$RUN_DIR/candidate.query"
 import json
