@@ -1,9 +1,11 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
+use std::io::BufRead;
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -49,11 +51,41 @@ pub struct ServerState {
     persist_state: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PathChecksum {
+    mtime_ns: i64,
+    ctime_ns: i64,
+    inode: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+enum PersistedDelta {
+    FileChange {
+        clock: u64,
+        path: String,
+        checksum: Option<PathChecksum>,
+    },
+    NamedCursorSet {
+        name: String,
+        clock: u64,
+        evicted: Vec<String>,
+    },
+    TriggerSet {
+        spec: TriggerSpec,
+    },
+    TriggerRemove {
+        name: String,
+    },
+}
+
 #[derive(Debug)]
 struct RootState {
     state_file: PathBuf,
+    delta_file: PathBuf,
+    delta_count: usize,
     clock: u64,
-    known_files: HashSet<String>,
+    known_files: HashMap<String, PathChecksum>,
     changes: Vec<(u64, String)>,
     named_cursors: HashMap<String, u64>,
     named_cursor_order: VecDeque<String>,
@@ -64,13 +96,16 @@ struct RootState {
 struct PersistedRootState {
     version: u32,
     clock: u64,
-    known_files: HashSet<String>,
+    known_files: HashMap<String, PathChecksum>,
     changes: Vec<(u64, String)>,
     named_cursors: HashMap<String, u64>,
     #[serde(default)]
     named_cursor_order: VecDeque<String>,
     triggers: HashMap<String, TriggerSpec>,
 }
+
+const PERSISTED_STATE_VERSION: u32 = 3;
+const PERSISTED_DELTA_COMPACT_AFTER: usize = 1024;
 
 enum SinceSpec {
     None,
@@ -161,21 +196,29 @@ impl ServerState {
         let since_spec = parse_since_spec(since);
         let (is_fresh_instance, files) = match since_spec {
             SinceSpec::None | SinceSpec::Unknown => {
-                (true, root.known_files.iter().cloned().collect())
+                (true, root.known_files.keys().cloned().collect())
             }
             SinceSpec::Clock(clock) => {
                 if clock > root.clock {
-                    (true, root.known_files.iter().cloned().collect())
+                    (true, root.known_files.keys().cloned().collect())
                 } else {
                     (false, changed_since(root, clock))
                 }
             }
             SinceSpec::Named(name) => {
                 let previous = root.named_cursors.insert(name.clone(), root.clock);
-                touch_named_cursor(root, &name, self.max_named_cursors);
-                maybe_persist_root_state(self.persist_state, root)?;
+                let evicted = touch_named_cursor(root, &name, self.max_named_cursors);
+                maybe_persist_delta(
+                    self.persist_state,
+                    root,
+                    PersistedDelta::NamedCursorSet {
+                        name: name.clone(),
+                        clock: root.clock,
+                        evicted,
+                    },
+                )?;
                 match previous {
-                    None => (true, root.known_files.iter().cloned().collect()),
+                    None => (true, root.known_files.keys().cloned().collect()),
                     Some(clock) => (false, changed_since(root, clock)),
                 }
             }
@@ -206,21 +249,22 @@ impl ServerState {
             .get_mut(&canonical)
             .expect("root must exist after ensure_root");
 
-        root.clock = root.clock.saturating_add(1);
-        root.changes.push((root.clock, relative.clone()));
-        if root.changes.len() > self.max_changes {
-            let keep_from = root.changes.len() - self.max_changes;
-            root.changes.drain(0..keep_from);
-        }
-
         let abs = canonical.join(&relative);
-        if abs.exists() {
-            root.known_files.insert(relative);
+        let checksum = if abs.exists() {
+            Some(path_checksum(&abs)?)
         } else {
-            root.known_files.remove(&relative);
-        }
-
-        maybe_persist_root_state(self.persist_state, root)?;
+            None
+        };
+        apply_file_change(root, self.max_changes, relative.clone(), checksum.clone());
+        maybe_persist_delta(
+            self.persist_state,
+            root,
+            PersistedDelta::FileChange {
+                clock: root.clock,
+                path: relative,
+                checksum,
+            },
+        )?;
         Ok(())
     }
 
@@ -261,7 +305,16 @@ impl ServerState {
                 command,
             },
         );
-        maybe_persist_root_state(self.persist_state, root)?;
+        let spec = root
+            .triggers
+            .get(name)
+            .expect("trigger should exist after insert")
+            .clone();
+        maybe_persist_delta(
+            self.persist_state,
+            root,
+            PersistedDelta::TriggerSet { spec },
+        )?;
         Ok(())
     }
 
@@ -300,7 +353,13 @@ impl ServerState {
             .get_mut(&canonical)
             .expect("root must exist after ensure_root");
         root.triggers.remove(name);
-        maybe_persist_root_state(self.persist_state, root)?;
+        maybe_persist_delta(
+            self.persist_state,
+            root,
+            PersistedDelta::TriggerRemove {
+                name: name.to_string(),
+            },
+        )?;
         Ok(())
     }
 
@@ -310,34 +369,65 @@ impl ServerState {
         }
 
         let state_file = root_state_file(root);
-        let (clock, known_files, changes, named_cursors, named_cursor_order, triggers) = if self
-            .persist_state
-        {
-            if let Some(parent) = state_file.parent() {
-                fs::create_dir_all(parent)?;
-            }
-
-            let loaded = load_persisted_state(&state_file)?;
-            if let Some(data) = loaded {
-                // One-time startup reconciliation; query-time fallback is intentionally avoided.
-                let current = scan_files(root)?;
-                let mut reconciled_changes = data.changes;
-                let mut reconciled_clock = data.clock;
-                let delta = changed_entries(&data.known_files, &current);
-                if !delta.is_empty() {
-                    reconciled_clock = reconciled_clock.saturating_add(1);
-                    for path in delta {
-                        reconciled_changes.push((reconciled_clock, path));
-                    }
+        let delta_file = root_delta_file(&state_file);
+        let (clock, known_files, changes, named_cursors, named_cursor_order, triggers, delta_count) =
+            if self.persist_state {
+                if let Some(parent) = state_file.parent() {
+                    fs::create_dir_all(parent)?;
                 }
-                (
-                    reconciled_clock,
-                    current,
-                    reconciled_changes,
-                    data.named_cursors,
-                    data.named_cursor_order,
-                    data.triggers,
-                )
+
+                let loaded = load_persisted_state(&state_file)?;
+                if let Some(data) = loaded {
+                    let mut root_state = RootState {
+                        state_file: state_file.clone(),
+                        delta_file: delta_file.clone(),
+                        delta_count: 0,
+                        clock: data.clock,
+                        known_files: data.known_files,
+                        changes: data.changes,
+                        named_cursors: data.named_cursors,
+                        named_cursor_order: data.named_cursor_order,
+                        triggers: data.triggers,
+                    };
+
+                    for delta in load_persisted_deltas(&delta_file)? {
+                        apply_persisted_delta(
+                            &mut root_state,
+                            self.max_changes,
+                            self.max_named_cursors,
+                            delta,
+                        );
+                    }
+
+                    // One-time startup reconciliation; query-time fallback is intentionally avoided.
+                    let current = scan_files(root)?;
+                    let changed = changed_entries(&root_state.known_files, &current);
+                    if !changed.is_empty() {
+                        for path in changed {
+                            let checksum = current.get(&path).cloned();
+                            apply_file_change(&mut root_state, self.max_changes, path, checksum);
+                        }
+                    }
+                    (
+                        root_state.clock,
+                        current,
+                        root_state.changes,
+                        root_state.named_cursors,
+                        root_state.named_cursor_order,
+                        root_state.triggers,
+                        root_state.delta_count,
+                    )
+                } else {
+                    (
+                        1,
+                        scan_files(root)?,
+                        Vec::new(),
+                        HashMap::new(),
+                        VecDeque::new(),
+                        HashMap::new(),
+                        0,
+                    )
+                }
             } else {
                 (
                     1,
@@ -346,21 +436,14 @@ impl ServerState {
                     HashMap::new(),
                     VecDeque::new(),
                     HashMap::new(),
+                    0,
                 )
-            }
-        } else {
-            (
-                1,
-                scan_files(root)?,
-                Vec::new(),
-                HashMap::new(),
-                VecDeque::new(),
-                HashMap::new(),
-            )
-        };
+            };
 
-        let root_state = RootState {
+        let mut root_state = RootState {
             state_file,
+            delta_file,
+            delta_count,
             clock,
             known_files,
             changes,
@@ -368,7 +451,7 @@ impl ServerState {
             named_cursor_order,
             triggers,
         };
-        maybe_persist_root_state(self.persist_state, &root_state)?;
+        maybe_compact_persisted_state(self.persist_state, &mut root_state)?;
         self.roots.insert(root.to_path_buf(), root_state);
         Ok(())
     }
@@ -398,6 +481,10 @@ fn root_state_file(root: &Path) -> PathBuf {
     root.join(".watchman-fanotify-state.json")
 }
 
+fn root_delta_file(state_file: &Path) -> PathBuf {
+    state_file.with_extension("deltas.jsonl")
+}
+
 fn load_persisted_state(path: &Path) -> io::Result<Option<PersistedRootState>> {
     if !path.exists() {
         return Ok(None);
@@ -408,9 +495,28 @@ fn load_persisted_state(path: &Path) -> io::Result<Option<PersistedRootState>> {
     Ok(Some(data))
 }
 
+fn load_persisted_deltas(path: &Path) -> io::Result<Vec<PersistedDelta>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let file = fs::File::open(path)?;
+    let reader = io::BufReader::new(file);
+    let mut out = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let delta = serde_json::from_str::<PersistedDelta>(&line)
+            .map_err(|err| io::Error::other(format!("parse delta: {err}")))?;
+        out.push(delta);
+    }
+    Ok(out)
+}
+
 fn persist_root_state(root: &RootState) -> io::Result<()> {
     let data = PersistedRootState {
-        version: 1,
+        version: PERSISTED_STATE_VERSION,
         clock: root.clock,
         known_files: root.known_files.clone(),
         changes: root.changes.clone(),
@@ -423,22 +529,67 @@ fn persist_root_state(root: &RootState) -> io::Result<()> {
     fs::write(&root.state_file, serialized)
 }
 
-fn maybe_persist_root_state(persist_state: bool, root: &RootState) -> io::Result<()> {
-    if persist_state {
-        persist_root_state(root)?;
+fn clear_persisted_deltas(path: &Path) -> io::Result<()> {
+    if path.exists() {
+        fs::remove_file(path)?;
     }
     Ok(())
 }
 
-fn touch_named_cursor(root: &mut RootState, cursor: &str, max_named_cursors: usize) {
+fn compact_persisted_state(root: &mut RootState) -> io::Result<()> {
+    persist_root_state(root)?;
+    clear_persisted_deltas(&root.delta_file)?;
+    root.delta_count = 0;
+    Ok(())
+}
+
+fn maybe_compact_persisted_state(persist_state: bool, root: &mut RootState) -> io::Result<()> {
+    if persist_state {
+        compact_persisted_state(root)?;
+    }
+    Ok(())
+}
+
+fn append_persisted_delta(root: &mut RootState, delta: &PersistedDelta) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&root.delta_file)?;
+    serde_json::to_writer(&mut file, delta)
+        .map_err(|err| io::Error::other(format!("serialize delta: {err}")))?;
+    file.write_all(b"\n")?;
+    root.delta_count = root.delta_count.saturating_add(1);
+    Ok(())
+}
+
+fn maybe_persist_delta(
+    persist_state: bool,
+    root: &mut RootState,
+    delta: PersistedDelta,
+) -> io::Result<()> {
+    if !persist_state {
+        return Ok(());
+    }
+    append_persisted_delta(root, &delta)?;
+    if root.delta_count >= PERSISTED_DELTA_COMPACT_AFTER {
+        compact_persisted_state(root)?;
+        root.delta_count = 0;
+    }
+    Ok(())
+}
+
+fn touch_named_cursor(root: &mut RootState, cursor: &str, max_named_cursors: usize) -> Vec<String> {
     root.named_cursor_order.retain(|name| name != cursor);
     root.named_cursor_order.push_back(cursor.to_string());
+    let mut evicted_names = Vec::new();
     while root.named_cursors.len() > max_named_cursors {
-        let Some(evicted) = root.named_cursor_order.pop_front() else {
+        let Some(evicted_name) = root.named_cursor_order.pop_front() else {
             break;
         };
-        root.named_cursors.remove(&evicted);
+        root.named_cursors.remove(&evicted_name);
+        evicted_names.push(evicted_name);
     }
+    evicted_names
 }
 
 fn parse_since_spec(since: Option<&str>) -> SinceSpec {
@@ -453,6 +604,79 @@ fn parse_since_spec(since: Option<&str>) -> SinceSpec {
     }
 }
 
+fn apply_file_change(
+    root: &mut RootState,
+    max_changes: usize,
+    path: String,
+    checksum: Option<PathChecksum>,
+) {
+    root.clock = root.clock.saturating_add(1);
+    root.changes.push((root.clock, path.clone()));
+    if root.changes.len() > max_changes {
+        let keep_from = root.changes.len() - max_changes;
+        root.changes.drain(0..keep_from);
+    }
+    match checksum {
+        Some(checksum) => {
+            root.known_files.insert(path, checksum);
+        }
+        None => {
+            root.known_files.remove(&path);
+        }
+    }
+}
+
+fn apply_persisted_delta(
+    root: &mut RootState,
+    max_changes: usize,
+    max_named_cursors: usize,
+    delta: PersistedDelta,
+) {
+    root.delta_count = root.delta_count.saturating_add(1);
+    match delta {
+        PersistedDelta::FileChange {
+            clock,
+            path,
+            checksum,
+        } => {
+            root.clock = root.clock.max(clock);
+            root.changes.push((clock, path.clone()));
+            if root.changes.len() > max_changes {
+                let keep_from = root.changes.len() - max_changes;
+                root.changes.drain(0..keep_from);
+            }
+            match checksum {
+                Some(checksum) => {
+                    root.known_files.insert(path, checksum);
+                }
+                None => {
+                    root.known_files.remove(&path);
+                }
+            }
+        }
+        PersistedDelta::NamedCursorSet {
+            name,
+            clock,
+            evicted,
+        } => {
+            root.clock = root.clock.max(clock);
+            root.named_cursors.insert(name.clone(), clock);
+            touch_named_cursor(root, &name, max_named_cursors);
+            for evicted_name in evicted {
+                root.named_cursors.remove(&evicted_name);
+                root.named_cursor_order
+                    .retain(|cursor| cursor != &evicted_name);
+            }
+        }
+        PersistedDelta::TriggerSet { spec } => {
+            root.triggers.insert(spec.name.clone(), spec);
+        }
+        PersistedDelta::TriggerRemove { name } => {
+            root.triggers.remove(&name);
+        }
+    }
+}
+
 fn changed_since(root: &RootState, since_clock: u64) -> Vec<String> {
     let mut uniq = BTreeSet::new();
     for (tick, path) in &root.changes {
@@ -463,28 +687,41 @@ fn changed_since(root: &RootState, since_clock: u64) -> Vec<String> {
     uniq.into_iter().collect()
 }
 
-fn changed_entries(old: &HashSet<String>, new: &HashSet<String>) -> Vec<String> {
+fn changed_entries(
+    old: &HashMap<String, PathChecksum>,
+    new: &HashMap<String, PathChecksum>,
+) -> Vec<String> {
     let mut uniq = BTreeSet::new();
-    for path in new {
-        if !old.contains(path) {
-            uniq.insert(path.clone());
+    for (path, checksum) in new {
+        match old.get(path) {
+            None => {
+                uniq.insert(path.clone());
+            }
+            Some(previous) if previous != checksum => {
+                uniq.insert(path.clone());
+            }
+            Some(_) => {}
         }
     }
-    for path in old {
-        if !new.contains(path) {
+    for path in old.keys() {
+        if !new.contains_key(path) {
             uniq.insert(path.clone());
         }
     }
     uniq.into_iter().collect()
 }
 
-fn scan_files(root: &Path) -> Result<HashSet<String>, std::io::Error> {
-    let mut out = HashSet::new();
+fn scan_files(root: &Path) -> Result<HashMap<String, PathChecksum>, std::io::Error> {
+    let mut out = HashMap::new();
     walk_dir(root, root, &mut out)?;
     Ok(out)
 }
 
-fn walk_dir(root: &Path, current: &Path, out: &mut HashSet<String>) -> Result<(), std::io::Error> {
+fn walk_dir(
+    root: &Path,
+    current: &Path,
+    out: &mut HashMap<String, PathChecksum>,
+) -> Result<(), std::io::Error> {
     for entry in fs::read_dir(current)? {
         let entry = entry?;
         let path = entry.path();
@@ -497,14 +734,33 @@ fn walk_dir(root: &Path, current: &Path, out: &mut HashSet<String>) -> Result<()
             continue;
         }
 
-        out.insert(relative.to_string_lossy().to_string());
-
         let meta = entry.metadata()?;
+        out.insert(
+            relative.to_string_lossy().to_string(),
+            checksum_from_metadata(&meta),
+        );
         if meta.is_dir() {
             walk_dir(root, &path, out)?;
         }
     }
     Ok(())
+}
+
+fn path_checksum(path: &Path) -> io::Result<PathChecksum> {
+    let meta = fs::metadata(path)?;
+    Ok(checksum_from_metadata(&meta))
+}
+
+fn checksum_from_metadata(meta: &fs::Metadata) -> PathChecksum {
+    PathChecksum {
+        mtime_ns: timespec_ns(meta.mtime(), meta.mtime_nsec()),
+        ctime_ns: timespec_ns(meta.ctime(), meta.ctime_nsec()),
+        inode: meta.ino(),
+    }
+}
+
+fn timespec_ns(seconds: i64, nanos: i64) -> i64 {
+    seconds.saturating_mul(1_000_000_000).saturating_add(nanos)
 }
 
 fn normalize_event_path(root: &Path, event_path: &str) -> Option<String> {
@@ -532,7 +788,10 @@ fn should_exclude(relative: &Path) -> bool {
         return false;
     };
     let first = first.as_os_str().to_string_lossy();
-    first == ".git" || first == ".jj" || first == ".watchman-fanotify-state.json"
+    first == ".git"
+        || first == ".jj"
+        || first == ".watchman-fanotify-state.json"
+        || first == ".watchman-fanotify-state.deltas.jsonl"
 }
 
 #[cfg(test)]
@@ -719,6 +978,37 @@ mod tests {
     }
 
     #[test]
+    fn appends_file_change_deltas_without_rewriting_snapshot() {
+        let base = make_repo("state-delta-journal");
+        fs::create_dir_all(base.join(".jj")).expect("create .jj dir");
+        fs::write(base.join("a.txt"), "one\n").expect("write initial file");
+
+        let state_path = root_state_file(&base);
+        let delta_path = root_delta_file(&state_path);
+        let mut state = ServerState::new();
+        let _ = state.query(&base, Some("c:0")).expect("initial query");
+        let initial_snapshot = fs::read(&state_path).expect("read state snapshot");
+
+        fs::write(base.join("a.txt"), "two\n").expect("modify file");
+        state
+            .record_event(&base, &base.join("a.txt").to_string_lossy())
+            .expect("record event");
+
+        let later_snapshot = fs::read(&state_path).expect("read snapshot after event");
+        assert_eq!(
+            initial_snapshot, later_snapshot,
+            "snapshot should not be rewritten for a single file delta"
+        );
+        let delta_bytes = fs::read(&delta_path).expect("read delta journal");
+        assert!(
+            !delta_bytes.is_empty(),
+            "delta journal should contain appended file change entries"
+        );
+
+        fs::remove_dir_all(base).expect("cleanup temp root");
+    }
+
+    #[test]
     fn bounds_change_history_and_named_cursors() {
         let base = make_repo("state-bounds");
         fs::write(base.join("a.txt"), "one\n").expect("write initial file");
@@ -815,6 +1105,33 @@ mod tests {
     }
 
     #[test]
+    fn reload_reconciles_offline_in_place_modification() {
+        let base = make_repo("state-offline-modify");
+        fs::create_dir_all(base.join(".jj")).expect("create .jj");
+        fs::write(base.join("a.txt"), "one\n").expect("write a");
+
+        let prior_clock = {
+            let mut state = ServerState::new();
+            let first = state.query(&base, Some("c:0")).expect("initial query");
+            first.clock
+        };
+
+        fs::write(base.join("a.txt"), "two\n").expect("modify a while daemon is down");
+
+        let mut state = ServerState::new();
+        let next = state
+            .query(&base, Some(&prior_clock))
+            .expect("query after offline modification");
+        assert!(
+            !next.is_fresh_instance,
+            "expected incremental reconciliation"
+        );
+        assert_eq!(next.files, vec!["a.txt".to_string()]);
+
+        fs::remove_dir_all(base).expect("cleanup");
+    }
+
+    #[test]
     fn excludes_internal_state_file_after_reload_scan() {
         let base = make_repo("state-internal-file-filter");
         fs::write(base.join("a.txt"), "one\n").expect("write a");
@@ -840,6 +1157,7 @@ mod tests {
         let base = make_repo("state-no-persist");
         fs::create_dir_all(base.join(".jj")).expect("create .jj");
         let state_path = root_state_file(&base);
+        let delta_path = root_delta_file(&state_path);
 
         {
             let mut state = ServerState::with_limits_and_persistence(50_000, 4_096, 1_024, false);
@@ -852,6 +1170,10 @@ mod tests {
         assert!(
             !state_path.exists(),
             "state file should not be created when persistence is disabled"
+        );
+        assert!(
+            !delta_path.exists(),
+            "delta file should not be created when persistence is disabled"
         );
 
         {

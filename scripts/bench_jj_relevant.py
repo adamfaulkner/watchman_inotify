@@ -2,7 +2,7 @@
 import argparse
 import json
 import os
-import socket
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -90,11 +90,9 @@ def wait_for_socket(sock: Path, timeout_s: float = 10.0) -> None:
     raise RuntimeError(f"timed out waiting for socket {sock}")
 
 
-def baseline_cmd(sock: Path, statedir: Path, payload: list) -> dict:
-    env = os.environ.copy()
-    env["WATCHMAN_TEST_STATE_DIR"] = str(statedir)
+def json_cli_cmd(cmd: list[str], payload: list, env: dict[str, str] | None = None) -> dict:
     proc = subprocess.run(
-        ["watchman", "--no-site-spawner", "-j", "--unix-listener-path", str(sock)],
+        cmd,
         input=(json.dumps(payload) + "\n").encode(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -106,42 +104,21 @@ def baseline_cmd(sock: Path, statedir: Path, payload: list) -> dict:
     return json.loads(proc.stdout.decode())
 
 
-def candidate_cmd(sock: Path, payload: list, use_sudo: bool) -> dict:
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    connected = False
-    last_error: Exception | None = None
-    for _ in range(30):
-        try:
-            s.connect(str(sock))
-            connected = True
-            break
-        except PermissionError as err:
-            last_error = err
-            if use_sudo:
-                subprocess.run(
-                    ["sudo", "-n", "chmod", "666", str(sock)],
-                    check=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            time.sleep(0.1)
-        except FileNotFoundError as err:
-            last_error = err
-            time.sleep(0.1)
-    if not connected:
-        s.close()
-        raise RuntimeError(f"unable to connect to candidate socket {sock}: {last_error}")
-    s.sendall((json.dumps(payload) + "\n").encode())
-    chunks = []
-    while True:
-        data = s.recv(1024 * 1024)
-        if not data:
-            break
-        chunks.append(data)
-        if b"\n" in data:
-            break
-    s.close()
-    return json.loads(b"".join(chunks).decode().strip())
+def baseline_cmd(sock: Path, statedir: Path, payload: list) -> dict:
+    env = os.environ.copy()
+    env["WATCHMAN_TEST_STATE_DIR"] = str(statedir)
+    return json_cli_cmd(
+        ["watchman", "--no-site-spawner", "-j", "--unix-listener-path", str(sock)],
+        payload,
+        env=env,
+    )
+
+
+def candidate_cmd(candidate_bin: Path, sock: Path, payload: list) -> dict:
+    return json_cli_cmd(
+        [str(candidate_bin), "-j", "--no-spawn", "--socket", str(sock)],
+        payload,
+    )
 
 
 def mutate_files(repo: Path, start: int, count: int) -> None:
@@ -163,6 +140,13 @@ def query_until_min_delta(
         time.sleep(poll_s)
         last = query_fn()
     return last, now_ms() - start
+
+
+def prepare_repo_copy(source_repo: Path, dest_repo: Path) -> Path:
+    if dest_repo.exists():
+        shutil.rmtree(dest_repo)
+    shutil.copytree(source_repo, dest_repo, symlinks=True)
+    return dest_repo
 
 
 def start_baseline(run_dir: Path) -> tuple[subprocess.Popen, int, Path, Path]:
@@ -289,25 +273,29 @@ def run_candidate(
     wrapper, daemon_pid, sock = start_candidate(run_dir, candidate_bin, persist_state, use_sudo)
     try:
         t0 = now_ms()
-        candidate_cmd(sock, ["watch-project", str(repo)], use_sudo)
+        candidate_cmd(candidate_bin, sock, ["watch-project", str(repo)])
         watch_project_ms = now_ms() - t0
 
         time.sleep(1.0)
         t0 = now_ms()
-        first = candidate_cmd(sock, ["query", str(repo), {"fields": ["name"]}], use_sudo)
+        first = candidate_cmd(candidate_bin, sock, ["query", str(repo), {"fields": ["name"]}])
         first_query_ms = now_ms() - t0
         clock_before = first["clock"]
 
         t0 = now_ms()
         steady = candidate_cmd(
-            sock, ["query", str(repo), {"fields": ["name"], "since": clock_before}], use_sudo
+            candidate_bin,
+            sock,
+            ["query", str(repo), {"fields": ["name"], "since": clock_before}],
         )
         steady_incremental_query_ms = now_ms() - t0
 
         mutate_files(repo, mutation_start, 1000)
         churn, post_churn_incremental_query_ms = query_until_min_delta(
             lambda: candidate_cmd(
-                sock, ["query", str(repo), {"fields": ["name"], "since": clock_before}], use_sudo
+                candidate_bin,
+                sock,
+                ["query", str(repo), {"fields": ["name"], "since": clock_before}],
             ),
             min_count=1000,
         )
@@ -320,25 +308,26 @@ def run_candidate(
 
     wrapper2, daemon_pid2, sock2 = start_candidate(run_dir, candidate_bin, persist_state, use_sudo)
     try:
-        candidate_cmd(sock2, ["watch-project", str(repo)], use_sudo)
+        candidate_cmd(candidate_bin, sock2, ["watch-project", str(repo)])
         t0 = now_ms()
         restart = candidate_cmd(
-            sock2, ["query", str(repo), {"fields": ["name"], "since": clock_after_churn}], use_sudo
+            candidate_bin,
+            sock2,
+            ["query", str(repo), {"fields": ["name"], "since": clock_after_churn}],
         )
         restart_gap_query_ms = now_ms() - t0
+        debug_status = candidate_cmd(candidate_bin, sock2, ["debug-status"])
     finally:
         stop_pid(daemon_pid2, use_sudo=use_sudo)
         stop_pid(wrapper2.pid, use_sudo=use_sudo)
 
     backend = "unknown"
-    try:
-        log = run_dir / "candidate.stdout"
-        text = log.read_text(errors="ignore")
-        for line in text.splitlines():
-            if '"event":"watcher_backend_detected"' in line and '"selected_backend":"' in line:
-                backend = line.split('"selected_backend":"', 1)[1].split('"', 1)[0]
-    except Exception:
-        pass
+    roots = debug_status.get("roots", [])
+    repo_root = str(repo.resolve())
+    for root in roots:
+        if root.get("root") == repo_root:
+            backend = str(root.get("backend", "unknown"))
+            break
 
     return {
         "daemon_pid_before_restart": daemon_pid,
@@ -373,8 +362,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--candidate-persist-state",
-        action="store_true",
-        help="Enable candidate state persistence (default: disabled)",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable candidate state persistence (default: true)",
     )
     parser.add_argument(
         "--mode",
@@ -412,20 +402,29 @@ def main() -> None:
     )
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    subprocess.run(["cargo", "build", "--release"], check=True)
+    candidate_bin = args.candidate_bin.resolve()
+    if args.mode in ("both", "candidate"):
+        if args.candidate_bin == Path("target/release/watchman-fanotify"):
+            subprocess.run(["cargo", "build", "--release"], check=True)
+        elif not candidate_bin.exists():
+            raise SystemExit(f"missing candidate binary: {candidate_bin}")
 
     out = {
         "run_dir": str(run_dir),
-        "repo": str(repo),
+        "source_repo": str(repo),
         "candidate_persist_state": args.candidate_persist_state,
     }
     if args.mode in ("both", "baseline"):
-        out["baseline"] = run_baseline(repo, run_dir)
+        baseline_repo = prepare_repo_copy(repo, run_dir / "repo-baseline")
+        out["baseline_repo"] = str(baseline_repo)
+        out["baseline"] = run_baseline(baseline_repo, run_dir)
     if args.mode in ("both", "candidate"):
+        candidate_repo = prepare_repo_copy(repo, run_dir / "repo-candidate")
+        out["candidate_repo"] = str(candidate_repo)
         out[args.candidate_label] = run_candidate(
-            repo,
+            candidate_repo,
             run_dir,
-            args.candidate_bin.resolve(),
+            candidate_bin,
             args.candidate_persist_state,
             args.candidate_use_sudo,
             args.candidate_mutation_start,
